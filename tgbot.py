@@ -361,7 +361,7 @@ def format_client_card(
     if voice_reply:
         voice_block = (
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎙 <b>ОТВЕТ НА ГОЛОСОВОЙ ВОПРОС:</b>\n"
+            f"🎯 <b>РЕЗУЛЬТАТ, КОТОРЫЙ ХОЧЕТ УВИДЕТЬ:</b>\n"
             f"«{html.escape(str(voice_reply))}»\n\n"
         )
 
@@ -427,9 +427,9 @@ def format_survey_pm_url(
 
     vr = (voice_reply or "").strip()
     if vr:
-        header = f"РАЗБОР + {vr}"
+        header = f"Результат, который я хочу увидеть: {vr}"
     else:
-        header = "РАЗБОР + ответ на гс"
+        header = "Результат, который я хочу увидеть:"
 
     # Вариант 1: Полный текст анкеты
     full_text = (
@@ -457,8 +457,8 @@ def format_survey_pm_url(
             return s
         return s[:max_len - 3].rstrip(",; ") + "..."
 
-    s_vr = truncate_field(vr, 60) if vr else "ответ на гс"
-    s_header = f"РАЗБОР + {s_vr}"
+    s_vr = truncate_field(vr, 60) if vr else ""
+    s_header = f"Результат, который я хочу увидеть: {s_vr}".strip()
     s_name = truncate_field(clean_name, 25)
     s_care = truncate_field(care, 35)
     s_q1 = truncate_field(q1, 35)
@@ -1262,12 +1262,12 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
     )
 
     kb_pm = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📩 Отправить «РАЗБОР»", url=url_pm)]
+        [InlineKeyboardButton(text="📩 Отправить анкету", url=url_pm)]
     ])
 
     await message.answer(
         "Готово! Остался один шаг, чтобы я получила твою анкету 🤍\n\n"
-        "Жми кнопку ниже — откроется наш чат, а слово «РАЗБОР» и твои ответы "
+        "Жми кнопку ниже — откроется наш чат, а твоя анкета и ответы "
         "уже будут вставлены в сообщение. Просто нажми «Отправить» 👇",
         reply_markup=kb_pm
     )
