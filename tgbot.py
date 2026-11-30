@@ -99,18 +99,15 @@ def get_voice_path_for_care(care_answer: str) -> str:
 IGNORED_MEDIA_GROUPS: Set[str] = set()
 
 
-def get_client_card_keyboard(client_id: int, is_in_dialog: bool = False) -> InlineKeyboardMarkup:
-    """Инлайн-кнопка под карточкой клиента в чате оператора."""
-    client_info = db.get_user(client_id)
-    cname = client_info.get("user_name", "Клиент") if client_info else "Клиент"
-
-    if is_in_dialog:
-        btn_text = f"🟢 В ДИАЛОГЕ С {cname[:12]}"
-    else:
-        btn_text = f"💬 Начать диалог с {cname[:12]}"
-
+def get_client_card_keyboard(client_id: int, is_in_dialog: bool = False, username: Optional[str] = None) -> InlineKeyboardMarkup:
+    """Инлайн-кнопка под карточкой клиента в чате оператора со ссылкой на профиль в Telegram."""
+    if username:
+        clean_user = username.strip().lstrip("@")
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"✉️ Написать @{clean_user}", url=f"https://t.me/{clean_user}")]
+        ])
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=btn_text, callback_data=f"start_dialog:{client_id}")]
+        [InlineKeyboardButton(text="👤 Профиль клиента", url=f"tg://user?id={client_id}")]
     ])
 
 
@@ -403,20 +400,40 @@ def format_survey_pm_url(
     q4: str,
     q5: str,
     q6: str,
+    voice_reply: Optional[str] = None,
     max_url_len: int = 2500
 ) -> str:
     """
     Формирует ссылку https://t.me/<operator>?text=... с предзаполненным текстом ответов клиента.
-    Гарантирует, что итоговый URL не превысит max_url_len (по умолчанию 2500 символов),
-    применяя безопасное сокращение полей или фолбэк с ID анкеты.
+    Шаблон:
+    РАЗБОР + {ответ на гс}
+
+    Имя: ...
+
+    Текущий уход:
+    • ...
+
+    Ответы по анкете:
+    1. Беспокоит: ...
+    2. Через 10 мин после умывания водой: ...
+    3. К середине дня: ...
+    4. Чувствительность: ...
+    5. Особенности / статус: ...
+    6. Аллергия: ...
     """
     clean_op = (operator_username or "miroslavskayaboks").strip().lstrip("@")
     base_url = f"https://t.me/{clean_op}?text="
     clean_name = (user_name or "Клиент").strip()
 
+    vr = (voice_reply or "").strip()
+    if vr:
+        header = f"РАЗБОР + {vr}"
+    else:
+        header = "РАЗБОР + ответ на гс"
+
     # Вариант 1: Полный текст анкеты
     full_text = (
-        f"РАЗБОР\n\n"
+        f"{header}\n\n"
         f"Имя: {clean_name}\n\n"
         f"Текущий уход:\n"
         f"• {care}\n\n"
@@ -440,6 +457,8 @@ def format_survey_pm_url(
             return s
         return s[:max_len - 3].rstrip(",; ") + "..."
 
+    s_vr = truncate_field(vr, 60) if vr else "ответ на гс"
+    s_header = f"РАЗБОР + {s_vr}"
     s_name = truncate_field(clean_name, 25)
     s_care = truncate_field(care, 35)
     s_q1 = truncate_field(q1, 35)
@@ -450,7 +469,7 @@ def format_survey_pm_url(
     s_q6 = truncate_field(q6, 25)
 
     short_text = (
-        f"РАЗБОР\n\n"
+        f"{s_header}\n\n"
         f"Имя: {s_name}\n\n"
         f"Текущий уход:\n"
         f"• {s_care}\n\n"
@@ -468,13 +487,11 @@ def format_survey_pm_url(
 
     # Вариант 3: Компактный фолбэк с ID анкеты (гарантированно умещается)
     fallback_text = (
-        f"РАЗБОР (Анкета #{user_id})\n\n"
-        f"Имя: {s_name}\n\n"
-        f"Текущий уход:\n"
-        f"• {truncate_field(care, 40)}\n\n"
-        f"Ответы по анкете:\n"
-        f"1. Беспокоит: {truncate_field(q1, 50)}\n"
-        f"2-6. Ответы сохранены в анкете #{user_id}"
+        f"{s_header}\n\n"
+        f"Имя: {s_name}\n"
+        f"Анкета #{user_id}\n"
+        f"Уход: {s_care}\n"
+        f"1:{s_q1[:20]} | 2:{s_q2[:15]} | 3:{s_q3[:15]} | 4:{s_q4[:15]} | 5:{s_q5[:15]} | 6:{s_q6[:15]}"
     )
     return base_url + urllib.parse.quote(fallback_text)
 
@@ -550,7 +567,7 @@ async def send_client_card(
     )
     parts = split_message_text(card_text, 4000)
 
-    kb_dialog = get_client_card_keyboard(user_id, is_in_dialog=False)
+    kb_dialog = get_client_card_keyboard(user_id, is_in_dialog=False, username=username)
 
     # 1. Всегда отправляем в ЛС операторам (включая ID 7875791813) с кнопкой «💬 Начать диалог»
     for oid in get_target_operators():
@@ -1119,6 +1136,37 @@ async def finish_survey(message: types.Message, state: FSMContext):
     else:
         logger.error(f"Файл голосового сообщения не найден: {voice_path}")
 
+    # Готовим ссылку на случай, если клиент захочет сразу нажать кнопку
+    q1 = answers.get("q1", "—")
+    q2 = answers.get("q2", "—")
+    q3 = answers.get("q3", "—")
+    q4 = answers.get("q4", "—")
+    q5 = answers.get("q5", "—")
+    if medical_note:
+        q5 = f"{q5} (уточнено: {medical_note})"
+    q6 = answers.get("q6", "—")
+    if allergy_note and "Да:" not in str(q6):
+        q6 = f"Да: {allergy_note}"
+
+    direct_pm_url = format_survey_pm_url(
+        operator_username=OPERATOR_PERSONAL_USERNAME,
+        user_id=user_id,
+        user_name=user_name,
+        care=care_answer,
+        q1=q1, q2=q2, q3=q3, q4=q4, q5=q5, q6=q6,
+        voice_reply=""
+    )
+    kb_direct = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📩 Открыть чат с Марией", url=direct_pm_url)]
+    ])
+
+    await message.answer(
+        "Напишите ваш ответ на вопрос из голосового сюда в чат 👇\n"
+        "<i>(или нажмите кнопку ниже, чтобы сразу перейти в личные сообщения к Марии)</i>",
+        parse_mode="HTML",
+        reply_markup=kb_direct
+    )
+
     # 7. Переводим клиентку в режим ожидания ответа на голосовое
     await state.set_state(Form.waiting_for_voice_reply)
     await state.update_data(
@@ -1142,7 +1190,6 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
 
     user_name = data.get("user_name") or user_info.get("user_name") or (message.from_user.first_name or "Клиент")
     username = message.from_user.username or data.get("username")
-    username_display = f"@{username}" if username else f"ID: {user_id}"
     care_answer = data.get("care_answer") or user_info.get("care_answer") or "Не указан"
     medical_note = data.get("medical_note") or user_info.get("medical_note")
     allergy_note = data.get("allergy_note") or user_info.get("allergy_note")
@@ -1165,21 +1212,21 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         reply_summary = message.text.strip()
         media_type = "text"
     elif message.voice:
-        reply_summary = "🎙 Голосовое сообщение (прикреплено ниже 👇)"
+        reply_summary = "Голосовой ответ записан в боте"
         media_type = "voice"
     elif message.audio:
-        reply_summary = "🎵 Аудиозапись (прикреплена ниже 👇)"
+        reply_summary = "Аудиозапись записана в боте"
         media_type = "audio"
     elif message.video_note:
-        reply_summary = "📹 Видеосообщение (кружок) (прикреплено ниже 👇)"
+        reply_summary = "Видеоответ (кружок) записан в боте"
         media_type = "video_note"
     elif message.photo:
         caption = f": {message.caption}" if message.caption else ""
-        reply_summary = f"📷 Фото{caption} (прикреплено ниже 👇)"
+        reply_summary = f"Фото{caption}"
         media_type = "photo"
     elif message.video:
         caption = f": {message.caption}" if message.caption else ""
-        reply_summary = f"🎬 Видео{caption} (прикреплено ниже 👇)"
+        reply_summary = f"Видео{caption}"
         media_type = "video"
     else:
         reply_summary = f"[{message.content_type}]"
@@ -1217,77 +1264,71 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         analysis_text=analysis_text
     )
 
-    # 3. Подтверждение клиентке в чат бота
-    await message.answer("Спасибо за ответ! Послушаю и скоро отвечу вам прямо сюда 🤍")
     await state.clear()
 
-    # 4. Отправляем заполненную анкету ЦЕЛИКОМ С ЭТИМ ОТВЕТОМ Марии (@miroslavskayaboks) и операторам
-    await send_client_card_to_topic(
+    # 3. Формируем ссылку на личные сообщения с предзаполненным шаблоном:
+    # РАЗБОР + {ответ на гс}
+    # Имя: ...
+    # Текущий уход: ...
+    # Ответы по анкете: ...
+    q1 = answers.get("q1", "—")
+    q2 = answers.get("q2", "—")
+    q3 = answers.get("q3", "—")
+    q4 = answers.get("q4", "—")
+    q5 = answers.get("q5", "—")
+    if medical_note:
+        q5 = f"{q5} (уточнено: {medical_note})"
+    q6 = answers.get("q6", "—")
+    if allergy_note and "Да:" not in str(q6):
+        q6 = f"Да: {allergy_note}"
+
+    voice_rep_for_url = message.text.strip() if message.text else reply_summary
+    url_pm = format_survey_pm_url(
+        operator_username=OPERATOR_PERSONAL_USERNAME,
         user_id=user_id,
         user_name=user_name,
-        username=username,
-        care_answer=care_answer,
-        answers=answers,
-        medical_note=medical_note,
-        allergy_note=allergy_note,
-        analysis_text=analysis_text,
-        voice_reply=reply_summary
+        care=care_answer,
+        q1=q1, q2=q2, q3=q3, q4=q4, q5=q5, q6=q6,
+        voice_reply=voice_rep_for_url
     )
 
-    # 5. Настраиваем диалог с Марией и операторами в ЛС
-    for oid in get_target_operators():
-        try:
-            # Активируем фокус диалога для оператора, чтобы Мария сразу была в диалоге
-            db.set_active_dialog(oid, user_id)
-            kb_op = get_operator_keyboard(oid)
+    kb_pm = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📩 Отправить «РАЗБОР»", url=url_pm)]
+    ])
 
-            # Если ответ был медиафайлом (голосовое, кружок, фото и т.д.),
-            # отправляем сам медиафайл прямо следом за анкетой
-            if not message.text:
-                copied = await bot.copy_message(
-                    chat_id=oid,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    reply_markup=kb_op
-                )
-                db.save_message_routing(
-                    operator_msg_id=copied.message_id,
-                    operator_id=oid,
-                    client_id=user_id
-                )
-            else:
-                sent_prompt = await bot.send_message(
-                    chat_id=oid,
-                    text=(
-                        f"💬 <b>Диалог с {html.escape(user_name)} открыт.</b>\n"
-                        f"✍️ <i>Вы можете отвечать прямо сюда (текстом или голосовым) — ответ уходит клиентке в бот.</i>"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=kb_op
-                )
-                db.save_message_routing(
-                    operator_msg_id=sent_prompt.message_id,
-                    operator_id=oid,
-                    client_id=user_id
-                )
-        except Exception as e:
-            logger.error(f"Не удалось настроить диалог с оператором {oid}: {e}")
+    await message.answer(
+        "Готово! Остался один шаг, чтобы я получила твою анкету 🤍\n\n"
+        "Жми кнопку ниже — откроется наш чат, а слово «РАЗБОР» и твои ответы "
+        "уже будут вставлены в сообщение. Просто нажми «Отправить» 👇",
+        reply_markup=kb_pm
+    )
 
-    # 6. Если настроена супергруппа с топиками — копируем медиафайл и в топик
-    op_chat_id = get_operator_chat_id()
-    if op_chat_id and not message.text:
-        user_db = db.get_user(user_id)
-        thread_id = user_db.get("thread_id") if user_db else None
-        if thread_id:
-            try:
-                await bot.copy_message(
-                    chat_id=op_chat_id,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    message_thread_id=thread_id
-                )
-            except Exception:
-                pass
+    # 4. Отправляем копию анкеты в ЛС Марии (ID 7875791813) и топик как резерв
+    try:
+        await send_client_card_to_topic(
+            user_id=user_id,
+            user_name=user_name,
+            username=username,
+            care_answer=care_answer,
+            answers=answers,
+            medical_note=medical_note,
+            allergy_note=allergy_note,
+            analysis_text=analysis_text,
+            voice_reply=reply_summary
+        )
+        if not message.text:
+            # Если ответ был голосовым / кружком — пересылаем его Марии в боте
+            for oid in get_target_operators():
+                try:
+                    await bot.copy_message(
+                        chat_id=oid,
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id
+                    )
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.error(f"Резервная отправка карточки оператору: {e}")
 
 
 # ================== РЕЖИМ ЖИВОГО ДИАЛОГА: ТОПИКИ ==================
@@ -1715,151 +1756,17 @@ async def handle_private_message(message: types.Message, state: FSMContext):
         media_type=str(message.content_type or "text")
     )
 
-    # Проверяем, есть ли активный диалог с оператором
-    active_operator_id = db.get_active_dialog_for_client(client_id)
-    if active_operator_id:
-        focused_now = db.get_active_dialog_for_operator(active_operator_id)
-        is_focused = (focused_now == client_id)
-
-        try:
-            if is_focused:
-                # Оператор СЕЙЧАС в диалоге с этим клиентом:
-                # Доставляем напрямую и мгновенно, без лишних кнопок!
-                if message.text:
-                    sent = await bot.send_message(
-                        chat_id=active_operator_id,
-                        text=f"👤 <b>{html.escape(client_name)}:</b>\n{html.escape(message.text)}",
-                        parse_mode="HTML"
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=sent.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-                else:
-                    head = await bot.send_message(
-                        chat_id=active_operator_id,
-                        text=f"👤 <b>{html.escape(client_name)}</b> прислал {message.content_type}:",
-                        parse_mode="HTML"
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=head.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-                    copied = await bot.copy_message(
-                        chat_id=active_operator_id,
-                        from_chat_id=message.chat.id,
-                        message_id=message.message_id
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=copied.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-            else:
-                # Сообщение от ДРУГОГО клиента (когда оператор общается с кем-то еще):
-                kb_switch = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text=f"💬 Переключиться на {client_name[:12]}", callback_data=f"start_dialog:{client_id}")]
-                ])
-                if message.text:
-                    sent = await bot.send_message(
-                        chat_id=active_operator_id,
-                        text=f"📩 <b>Сообщение от другого клиента!</b>\n👤 <b>{html.escape(client_name)}</b> ({username_display}):\n«{html.escape(message.text)}»",
-                        parse_mode="HTML",
-                        reply_markup=kb_switch
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=sent.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-                else:
-                    sent = await bot.send_message(
-                        chat_id=active_operator_id,
-                        text=f"📩 <b>{html.escape(client_name)}</b> ({username_display}) прислал {message.content_type}:",
-                        parse_mode="HTML",
-                        reply_markup=kb_switch
-                    )
-                    copied = await bot.copy_message(
-                        chat_id=active_operator_id,
-                        from_chat_id=message.chat.id,
-                        message_id=message.message_id
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=sent.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-                    db.save_message_routing(
-                        operator_msg_id=copied.message_id,
-                        operator_id=active_operator_id,
-                        client_id=client_id
-                    )
-        except Exception as e:
-            logger.error(f"Не удалось доставить сообщение оператору {active_operator_id}: {e}")
-
-        # Также дублируем в топик супергруппы, если настроена
-        op_chat_id = get_operator_chat_id()
-        if op_chat_id and user_info and user_info.get("thread_id"):
-            try:
-                await bot.copy_message(
-                    chat_id=op_chat_id,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    message_thread_id=user_info["thread_id"]
-                )
-            except Exception:
-                pass
-        return
-
-    # Диалог сейчас НЕ активен, но клиент отправил сообщение после прохождения анкеты
-    await message.answer("Ваше сообщение получено. Скоро я отвечу вам прямо сюда.")
-
-    kb_dialog = get_client_card_keyboard(client_id, is_in_dialog=False)
-
-    for oid in get_target_operators():
-        try:
-            header_msg = await bot.send_message(
-                chat_id=oid,
-                text=f"📩 <b>Новое сообщение от клиента {html.escape(client_name)} ({username_display}):</b>",
-                parse_mode="HTML"
-            )
-            db.save_message_routing(
-                operator_msg_id=header_msg.message_id,
-                operator_id=oid,
-                client_id=client_id
-            )
-            copied = await bot.copy_message(
-                chat_id=oid,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
-                reply_markup=kb_dialog
-            )
-            db.save_message_routing(
-                operator_msg_id=copied.message_id,
-                operator_id=oid,
-                client_id=client_id
-            )
-        except Exception as e:
-            logger.error(f"Не удалось переслать сообщение оператору {oid}: {e}")
-
-    # Если настроена супергруппа с топиками
-    op_chat_id = get_operator_chat_id()
-    if op_chat_id and user_info:
-        thread_id = user_info.get("thread_id")
-        if not thread_id:
-            thread_id = await ensure_operator_topic(client_id, client_name, message.from_user.username)
-        if thread_id:
-            try:
-                await bot.copy_message(
-                    chat_id=op_chat_id,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    message_thread_id=thread_id
-                )
-            except Exception:
-                pass
+    # Диалога в боте больше нет — направляем клиента в личные сообщения к Марии
+    clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
+    kb_to_maria = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Написать Марии в ЛС", url=f"https://t.me/{clean_op}")]
+    ])
+    await message.answer(
+        "Мы общаемся с вами в личных сообщениях 🤍\n\n"
+        "Нажмите кнопку ниже, чтобы перейти в диалог со мной:",
+        reply_markup=kb_to_maria
+    )
+    return
 
 
 # ================== СТАРТ ПРИЛОЖЕНИЯ ==================
