@@ -1136,37 +1136,6 @@ async def finish_survey(message: types.Message, state: FSMContext):
     else:
         logger.error(f"Файл голосового сообщения не найден: {voice_path}")
 
-    # Готовим ссылку на случай, если клиент захочет сразу нажать кнопку
-    q1 = answers.get("q1", "—")
-    q2 = answers.get("q2", "—")
-    q3 = answers.get("q3", "—")
-    q4 = answers.get("q4", "—")
-    q5 = answers.get("q5", "—")
-    if medical_note:
-        q5 = f"{q5} (уточнено: {medical_note})"
-    q6 = answers.get("q6", "—")
-    if allergy_note and "Да:" not in str(q6):
-        q6 = f"Да: {allergy_note}"
-
-    direct_pm_url = format_survey_pm_url(
-        operator_username=OPERATOR_PERSONAL_USERNAME,
-        user_id=user_id,
-        user_name=user_name,
-        care=care_answer,
-        q1=q1, q2=q2, q3=q3, q4=q4, q5=q5, q6=q6,
-        voice_reply=""
-    )
-    kb_direct = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📩 Открыть чат с Марией", url=direct_pm_url)]
-    ])
-
-    await message.answer(
-        "Напишите ваш ответ на вопрос из голосового сюда в чат 👇\n"
-        "<i>(или нажмите кнопку ниже, чтобы сразу перейти в личные сообщения к Марии)</i>",
-        parse_mode="HTML",
-        reply_markup=kb_direct
-    )
-
     # 7. Переводим клиентку в режим ожидания ответа на голосовое
     await state.set_state(Form.waiting_for_voice_reply)
     await state.update_data(
