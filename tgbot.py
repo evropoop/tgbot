@@ -401,12 +401,12 @@ def format_survey_pm_url(
     q5: str,
     q6: str,
     voice_reply: Optional[str] = None,
-    max_url_len: int = 2500
+    max_url_len: int = 4096
 ) -> str:
     """
     Формирует ссылку https://t.me/<operator>?text=... с предзаполненным текстом ответов клиента.
     Шаблон:
-    РАЗБОР + {ответ на гс}
+    Результат, который я хочу увидеть: {ответ на гс}
 
     Имя: ...
 
@@ -424,74 +424,93 @@ def format_survey_pm_url(
     clean_op = (operator_username or "miroslavskayaboks").strip().lstrip("@")
     base_url = f"https://t.me/{clean_op}?text="
     clean_name = (user_name or "Клиент").strip()
-
     vr = (voice_reply or "").strip()
-    if vr:
-        header = f"Результат, который я хочу увидеть: {vr}"
-    else:
-        header = "Результат, который я хочу увидеть:"
 
-    # Вариант 1: Полный текст анкеты
-    full_text = (
-        f"{header}\n\n"
-        f"Имя: {clean_name}\n\n"
-        f"Текущий уход:\n"
-        f"• {care}\n\n"
-        f"Ответы по анкете:\n"
-        f"1. Беспокоит: {q1}\n"
-        f"2. Через 10 мин после умывания водой: {q2}\n"
-        f"3. К середине дня: {q3}\n"
-        f"4. Чувствительность: {q4}\n"
-        f"5. Особенности / статус: {q5}\n"
-        f"6. Аллергия: {q6}"
-    )
+    def build_survey_text(vals: Dict[str, str]) -> str:
+        header = (
+            f"Результат, который я хочу увидеть: {vals['vr']}"
+            if vals["vr"]
+            else "Результат, который я хочу увидеть:"
+        )
+        return (
+            f"{header}\n\n"
+            f"Имя: {vals['name']}\n\n"
+            f"Текущий уход:\n"
+            f"• {vals['care']}\n\n"
+            f"Ответы по анкете:\n"
+            f"1. Беспокоит: {vals['q1']}\n"
+            f"2. Через 10 мин после умывания водой: {vals['q2']}\n"
+            f"3. К середине дня: {vals['q3']}\n"
+            f"4. Чувствительность: {vals['q4']}\n"
+            f"5. Особенности / статус: {vals['q5']}\n"
+            f"6. Аллергия: {vals['q6']}"
+        )
 
-    encoded_full = urllib.parse.quote(full_text)
-    if len(base_url + encoded_full) <= max_url_len:
-        return base_url + encoded_full
-
-    # Вариант 2: Безопасное сокращение самых длинных полей (все вопросы 1-7 сохраняются)
     def truncate_field(val: Any, max_len: int) -> str:
         s = str(val or "—").strip()
         if len(s) <= max_len:
             return s
-        return s[:max_len - 3].rstrip(",; ") + "..."
+        return s[:max(1, max_len - 3)].rstrip(",; ") + "..."
 
-    s_vr = truncate_field(vr, 60) if vr else ""
-    s_header = f"Результат, который я хочу увидеть: {s_vr}".strip()
-    s_name = truncate_field(clean_name, 25)
-    s_care = truncate_field(care, 35)
-    s_q1 = truncate_field(q1, 35)
-    s_q2 = truncate_field(q2, 25)
-    s_q3 = truncate_field(q3, 20)
-    s_q4 = truncate_field(q4, 25)
-    s_q5 = truncate_field(q5, 25)
-    s_q6 = truncate_field(q6, 25)
+    orig_vals = {
+        "vr": vr,
+        "name": clean_name,
+        "care": str(care or "—").strip(),
+        "q1": str(q1 or "—").strip(),
+        "q2": str(q2 or "—").strip(),
+        "q3": str(q3 or "—").strip(),
+        "q4": str(q4 or "—").strip(),
+        "q5": str(q5 or "—").strip(),
+        "q6": str(q6 or "—").strip(),
+    }
 
-    short_text = (
-        f"{s_header}\n\n"
-        f"Имя: {s_name}\n\n"
-        f"Текущий уход:\n"
-        f"• {s_care}\n\n"
-        f"Ответы по анкете:\n"
-        f"1. Беспокоит: {s_q1}\n"
-        f"2. Через 10 мин после умывания водой: {s_q2}\n"
-        f"3. К середине дня: {s_q3}\n"
-        f"4. Чувствительность: {s_q4}\n"
-        f"5. Особенности / статус: {s_q5}\n"
-        f"6. Аллергия: {s_q6}"
-    )
-    encoded_short = urllib.parse.quote(short_text)
-    if len(base_url + encoded_short) <= max_url_len:
-        return base_url + encoded_short
+    # Вариант 1: Полный текст анкеты без каких-либо сокращений
+    encoded_full = urllib.parse.quote(build_survey_text(orig_vals))
+    if len(base_url + encoded_full) <= max_url_len:
+        return base_url + encoded_full
+
+    # Вариант 2: Умное точечное сокращение только самых длинных полей,
+    # пока URL не уложится в max_url_len (короткие ответы остаются нетронутыми)
+    limits = {k: len(v) for k, v in orig_vals.items()}
+    min_limits = {
+        "vr": 40,
+        "q1": 35,
+        "q5": 25,
+        "q6": 25,
+        "care": 30,
+        "q2": 20,
+        "q3": 20,
+        "q4": 20,
+        "name": 15,
+    }
+
+    while True:
+        current_vals = {k: truncate_field(orig_vals[k], limits[k]) for k in orig_vals}
+        encoded_cur = urllib.parse.quote(build_survey_text(current_vals))
+        if len(base_url + encoded_cur) <= max_url_len:
+            return base_url + encoded_cur
+
+        # Ищем самое длинное поле среди тех, которые ещё можно безопасно укоротить
+        candidates = [k for k in orig_vals if limits[k] > min_limits[k]]
+        if not candidates:
+            break
+        longest_key = max(candidates, key=lambda k: limits[k] - min_limits[k])
+        excess = limits[longest_key] - min_limits[longest_key]
+        step = max(5, min(excess, max(10, excess // 3)))
+        limits[longest_key] -= step
 
     # Вариант 3: Компактный фолбэк с ID анкеты (гарантированно умещается)
+    s_vr = truncate_field(vr, 40) if vr else ""
+    s_header = f"Результат, который я хочу увидеть: {s_vr}".strip()
+    s_name = truncate_field(clean_name, 20)
+    s_care = truncate_field(care, 30)
     fallback_text = (
         f"{s_header}\n\n"
         f"Имя: {s_name}\n"
         f"Анкета #{user_id}\n"
         f"Уход: {s_care}\n"
-        f"1:{s_q1[:20]} | 2:{s_q2[:15]} | 3:{s_q3[:15]} | 4:{s_q4[:15]} | 5:{s_q5[:15]} | 6:{s_q6[:15]}"
+        f"1:{orig_vals['q1'][:20]} | 2:{orig_vals['q2'][:15]} | 3:{orig_vals['q3'][:15]} | "
+        f"4:{orig_vals['q4'][:15]} | 5:{orig_vals['q5'][:15]} | 6:{orig_vals['q6'][:15]}"
     )
     return base_url + urllib.parse.quote(fallback_text)
 
@@ -1252,25 +1271,38 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         q6 = f"Да: {allergy_note}"
 
     voice_rep_for_url = message.text.strip() if message.text else reply_summary
-    url_pm = format_survey_pm_url(
-        operator_username=OPERATOR_PERSONAL_USERNAME,
-        user_id=user_id,
-        user_name=user_name,
-        care=care_answer,
-        q1=q1, q2=q2, q3=q3, q4=q4, q5=q5, q6=q6,
-        voice_reply=voice_rep_for_url
-    )
-
-    kb_pm = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📩 Отправить анкету", url=url_pm)]
-    ])
-
-    await message.answer(
+    pm_msg_text = (
         "Готово! Остался один шаг, чтобы мы могли продолжить🤍\n\n"
         "Жми кнопку ниже — откроется наш чат, а твоя анкета и ответы "
-        "уже будут вставлены в сообщение. Просто нажми «Отправить» 👇",
-        reply_markup=kb_pm
+        "уже будут вставлены в сообщение. Просто нажми «Отправить» 👇"
     )
+    sent_pm = False
+    for url_limit in (4096, 3200, 2500, 2000):
+        url_pm = format_survey_pm_url(
+            operator_username=OPERATOR_PERSONAL_USERNAME,
+            user_id=user_id,
+            user_name=user_name,
+            care=care_answer,
+            q1=q1, q2=q2, q3=q3, q4=q4, q5=q5, q6=q6,
+            voice_reply=voice_rep_for_url,
+            max_url_len=url_limit
+        )
+        kb_pm = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📩 Отправить анкету", url=url_pm)]
+        ])
+        try:
+            await message.answer(pm_msg_text, reply_markup=kb_pm)
+            sent_pm = True
+            break
+        except TelegramBadRequest as e:
+            logger.warning(f"TelegramBadRequest при отправке кнопки с лимитом {url_limit} (len={len(url_pm)}): {e}")
+
+    if not sent_pm:
+        clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
+        kb_fallback = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📩 Открыть чат с Марией", url=f"https://t.me/{clean_op}")]
+        ])
+        await message.answer(pm_msg_text, reply_markup=kb_fallback)
 
     # 4. Отправляем копию анкеты в ЛС Марии (ID 7875791813) и топик как резерв
     try:
