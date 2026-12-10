@@ -368,7 +368,7 @@ SURVEY_STEPS: Dict[str, Dict[str, Any]] = {
     },
     "q19": {
         "step_header": "ШАГ 5: Контакты",
-        "text": "19. Удобный контакт для связи (номер телефона для WhatsApp / Telegram или ваш @username)",
+        "text": "19. Удобный контакт для связи (номер телефона для WhatsApp / Telegram или ваш @miroslavskayaboks)",
         "type": "contact",
     },
 }
@@ -854,7 +854,7 @@ async def render_current_question(message: types.Message, state: FSMContext):
             one_time_keyboard=True
         )
         await message.answer(
-            f"{text}\n\n<i>Нажмите кнопку «📱 Поделиться контактом» ниже или напишите номер телефона / @username вручную:</i>",
+            f"{text}\n\n<i>Нажмите кнопку «📱 Поделиться контактом» ниже или напишите номер телефона / @miroslavskayaboks вручную:</i>",
             parse_mode="HTML",
             reply_markup=reply_kb
         )
@@ -1082,6 +1082,12 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     # Шаг 19: Контакт (кнопка «Поделиться контактом» или текст)
     if q_id == "q19":
         contact_value = ""
+        if message.voice or message.audio or message.video_note:
+            await message.answer(
+                "🎙 Голосовые сообщения здесь не принимаются — пожалуйста, напишите ваш контакт текстом "
+                "(номер телефона или @miroslavskayaboks) либо нажмите кнопку «📱 Поделиться контактом» 👇"
+            )
+            return
         if message.contact and message.contact.phone_number:
             phone = message.contact.phone_number.strip()
             if not phone.startswith("+") and phone.isdigit():
@@ -1091,7 +1097,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
             contact_value = message.text.strip()[:120]
         else:
             await message.answer(
-                "Пожалуйста, нажмите кнопку «📱 Поделиться контактом» или напишите номер телефона / @username:"
+                "Пожалуйста, нажмите кнопку «📱 Поделиться контактом» или напишите номер телефона / @miroslavskayaboks:"
             )
             return
 
@@ -1103,6 +1109,13 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
         except Exception:
             pass
         await advance_to_next(message, state, None)
+        return
+
+    # Если в вопросе со свободным ответом прислали голосовое / аудио / кружок
+    if message.voice or message.audio or message.video_note:
+        await message.answer(
+            "🎙 Голосовые сообщения здесь не принимаются — пожалуйста, напишите ваш ответ текстом ✍️"
+        )
         return
 
     # Остальные текстовые вопросы требуют текстового сообщения
