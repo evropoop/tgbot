@@ -1,7 +1,7 @@
 """
 Модуль базы данных SQLite для проекта «Анкета» (tgbot).
-Управляет пользователями, соответствием User ID <-> Topic ID в Telegram,
-сохранением анкет и настройками.
+Управляет пользователями, уникальной нумерацией заявок (Заявка №...),
+соответствием User ID <-> Topic ID в Telegram, сохранением анкет и настройками.
 """
 
 import os
@@ -43,7 +43,7 @@ def get_connection():
 def init_db():
     with get_connection() as conn:
         cursor = conn.cursor()
-        
+
         # Таблица пользователей и их топиков
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -52,6 +52,14 @@ def init_db():
                 user_name TEXT,
                 thread_id INTEGER UNIQUE,
                 survey_completed INTEGER DEFAULT 0,
+                application_id INTEGER,
+                has_contraindications INTEGER DEFAULT 0,
+                contraindications_flag TEXT,
+                voice_tag TEXT,
+                client_age TEXT,
+                client_city TEXT,
+                client_contact TEXT,
+                voice_reply TEXT,
                 tags TEXT,
                 care_answer TEXT,
                 medical_note TEXT,
@@ -62,12 +70,55 @@ def init_db():
                 updated_at TEXT
             )
         """)
-        
+
+        # Безопасная миграция существующей таблицы users
+        new_user_columns = [
+            ("application_id", "INTEGER"),
+            ("has_contraindications", "INTEGER DEFAULT 0"),
+            ("contraindications_flag", "TEXT"),
+            ("voice_tag", "TEXT"),
+            ("client_age", "TEXT"),
+            ("client_city", "TEXT"),
+            ("client_contact", "TEXT"),
+            ("voice_reply", "TEXT"),
+        ]
+        for col_name, col_type in new_user_columns:
+            try:
+                cursor.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}")
+            except sqlite3.OperationalError:
+                pass
+
+        # Таблица заявок с автоинкрементным уникальным номером (Заявка №...)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                user_name TEXT,
+                has_contraindications INTEGER DEFAULT 0,
+                contraindications_flag TEXT,
+                contraindications_list TEXT,
+                voice_tag TEXT,
+                care_answer TEXT,
+                client_age TEXT,
+                client_city TEXT,
+                client_contact TEXT,
+                answers_json TEXT,
+                analysis_text TEXT,
+                voice_reply TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_applications_user_id ON applications(user_id)
+        """)
+
         # Индекс для быстрого поиска пользователя по thread_id
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_users_thread_id ON users(thread_id)
         """)
-        
+
         # Таблица системных настроек (например, operator_chat_id)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS settings (
@@ -76,7 +127,7 @@ def init_db():
             )
         """)
 
-        # Таблица активных диалогов (Оператор <-> Клиент, поддержка нескольких параллельных)
+        # Таблица активных диалогов (Оператор <-> Клиент)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS active_dialogs (
                 operator_id INTEGER,
@@ -167,25 +218,93 @@ def save_survey_results(
     medical_note: Optional[str],
     allergy_note: Optional[str],
     answers_dict: Dict[str, Any],
-    analysis_text: str
-):
+    analysis_text: str,
+    has_contraindications: bool = False,
+    contraindications_flag: str = "",
+    contraindications_list: str = "",
+    voice_tag: str = "voice_3",
+    client_age: str = "",
+    client_city: str = "",
+    client_contact: str = "",
+    voice_reply: Optional[str] = None,
+    existing_application_id: Optional[int] = None,
+) -> int:
+    """
+    Сохраняет результаты анкеты в таблицы applications и users.
+    Возвращает уникальный номер заявки (application_id).
+    """
     now = datetime.now().isoformat()
     tags_json = json.dumps(tags, ensure_ascii=False)
     answers_json = json.dumps(answers_dict, ensure_ascii=False)
-    
+    contra_int = 1 if has_contraindications else 0
+
     with get_connection() as conn:
         cursor = conn.cursor()
+
+        if existing_application_id:
+            cursor.execute("""
+                UPDATE applications SET
+                    username = COALESCE(?, username),
+                    user_name = ?,
+                    has_contraindications = ?,
+                    contraindications_flag = ?,
+                    contraindications_list = ?,
+                    voice_tag = ?,
+                    care_answer = ?,
+                    client_age = ?,
+                    client_city = ?,
+                    client_contact = ?,
+                    answers_json = ?,
+                    analysis_text = ?,
+                    voice_reply = COALESCE(?, voice_reply),
+                    updated_at = ?
+                WHERE id = ?
+            """, (
+                username, user_name, contra_int, contraindications_flag,
+                contraindications_list, voice_tag, care_answer,
+                client_age, client_city, client_contact,
+                answers_json, analysis_text, voice_reply, now,
+                existing_application_id
+            ))
+            application_id = existing_application_id
+        else:
+            cursor.execute("""
+                INSERT INTO applications (
+                    user_id, username, user_name,
+                    has_contraindications, contraindications_flag, contraindications_list,
+                    voice_tag, care_answer, client_age, client_city, client_contact,
+                    answers_json, analysis_text, voice_reply, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, username, user_name,
+                contra_int, contraindications_flag, contraindications_list,
+                voice_tag, care_answer, client_age, client_city, client_contact,
+                answers_json, analysis_text, voice_reply, now, now
+            ))
+            application_id = cursor.lastrowid
+
         cursor.execute("""
             INSERT INTO users (
                 user_id, username, user_name, survey_completed,
+                application_id, has_contraindications, contraindications_flag,
+                voice_tag, client_age, client_city, client_contact, voice_reply,
                 tags, care_answer, medical_note, allergy_note,
                 answers_json, analysis_text, created_at, updated_at
             )
-            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = COALESCE(excluded.username, users.username),
                 user_name = excluded.user_name,
                 survey_completed = 1,
+                application_id = excluded.application_id,
+                has_contraindications = excluded.has_contraindications,
+                contraindications_flag = excluded.contraindications_flag,
+                voice_tag = excluded.voice_tag,
+                client_age = excluded.client_age,
+                client_city = excluded.client_city,
+                client_contact = excluded.client_contact,
+                voice_reply = COALESCE(excluded.voice_reply, users.voice_reply),
                 tags = excluded.tags,
                 care_answer = excluded.care_answer,
                 medical_note = excluded.medical_note,
@@ -195,10 +314,46 @@ def save_survey_results(
                 updated_at = excluded.updated_at
         """, (
             user_id, username, user_name,
+            application_id, contra_int, contraindications_flag,
+            voice_tag, client_age, client_city, client_contact, voice_reply,
             tags_json, care_answer, medical_note, allergy_note,
             answers_json, analysis_text, now, now
         ))
         conn.commit()
+    return application_id
+
+
+def update_application_voice_reply(application_id: int, user_id: int, voice_reply: str):
+    """Сохраняет ответ клиента на финальный вопрос из голосового сообщения."""
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if application_id:
+            cursor.execute(
+                "UPDATE applications SET voice_reply = ?, updated_at = ? WHERE id = ?",
+                (voice_reply, now, application_id)
+            )
+        cursor.execute(
+            "UPDATE users SET voice_reply = ?, updated_at = ? WHERE user_id = ?",
+            (voice_reply, now, user_id)
+        )
+        conn.commit()
+
+
+def get_application(application_id: int) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM applications WHERE id = ?", (application_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_all_applications() -> List[Dict[str, Any]]:
+    """Возвращает все заявки для экспорта в таблицу."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM applications ORDER BY id DESC")
+        return [dict(row) for row in cursor.fetchall()]
 
 
 def set_user_thread_id(user_id: int, thread_id: int):
@@ -271,9 +426,7 @@ def set_active_dialog(operator_id: int, client_id: int, window_msg_id: Optional[
     now = datetime.now().isoformat()
     with get_connection() as conn:
         cursor = conn.cursor()
-        # Снимаем фокус с других диалогов этого оператора
         cursor.execute("UPDATE active_dialogs SET is_focused = 0 WHERE operator_id = ?", (operator_id,))
-        # Добавляем или обновляем диалог с данным клиентом как сфокусированный
         if window_msg_id is not None:
             cursor.execute("""
                 INSERT INTO active_dialogs (operator_id, client_id, is_focused, window_msg_id, started_at)
@@ -290,7 +443,6 @@ def set_active_dialog(operator_id: int, client_id: int, window_msg_id: Optional[
 
 
 def set_dialog_window_msg_id(operator_id: int, client_id: int, window_msg_id: int):
-    """Сохраняет ID сообщения диалогового окна оператора для динамического обновления."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -301,7 +453,6 @@ def set_dialog_window_msg_id(operator_id: int, client_id: int, window_msg_id: in
 
 
 def get_dialog_window_msg_id(operator_id: int, client_id: int) -> Optional[int]:
-    """Возвращает ID сообщения диалогового окна оператора."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -313,7 +464,6 @@ def get_dialog_window_msg_id(operator_id: int, client_id: int) -> Optional[int]:
 
 
 def get_active_dialog_for_operator(operator_id: int) -> Optional[int]:
-    """Возвращает client_id текущего сфокусированного диалога оператора (если оператор внутри чата)."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -325,7 +475,6 @@ def get_active_dialog_for_operator(operator_id: int) -> Optional[int]:
 
 
 def leave_current_chat(operator_id: int) -> Optional[int]:
-    """Снимает фокус со всех диалогов оператора (выход из комнаты чата), сохраняя все диалоги открытыми."""
     focused = get_active_dialog_for_operator(operator_id)
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -335,7 +484,6 @@ def leave_current_chat(operator_id: int) -> Optional[int]:
 
 
 def get_open_dialogs_for_operator(operator_id: int) -> List[Dict[str, Any]]:
-    """Возвращает список всех открытых диалогов оператора."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -349,7 +497,6 @@ def get_open_dialogs_for_operator(operator_id: int) -> List[Dict[str, Any]]:
 
 
 def get_active_dialog_for_client(client_id: int) -> Optional[int]:
-    """Возвращает operator_id, с которым открыт диалог у клиента."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -361,7 +508,6 @@ def get_active_dialog_for_client(client_id: int) -> Optional[int]:
 
 
 def switch_operator_focus(operator_id: int, client_id: int):
-    """Переключает фокус оператора на указанного клиента."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE active_dialogs SET is_focused = 0 WHERE operator_id = ?", (operator_id,))
@@ -373,7 +519,6 @@ def switch_operator_focus(operator_id: int, client_id: int):
 
 
 def close_active_dialog_for_operator(operator_id: int, client_id: Optional[int] = None) -> Optional[int]:
-    """Закрывает диалог с указанным клиентом (или текущим сфокусированным) и возвращает client_id."""
     with get_connection() as conn:
         cursor = conn.cursor()
         if not client_id:
@@ -384,7 +529,6 @@ def close_active_dialog_for_operator(operator_id: int, client_id: Optional[int] 
                 "DELETE FROM active_dialogs WHERE operator_id = ? AND client_id = ?",
                 (operator_id, client_id)
             )
-            # Переключаем фокус на следующий оставшийся диалог, если он есть
             cursor.execute(
                 "SELECT client_id FROM active_dialogs WHERE operator_id = ? ORDER BY started_at DESC LIMIT 1",
                 (operator_id,)
@@ -401,7 +545,6 @@ def close_active_dialog_for_operator(operator_id: int, client_id: Optional[int] 
 
 
 def close_all_dialogs_for_operator(operator_id: int) -> List[int]:
-    """Закрывает все открытые диалоги оператора и возвращает список client_id."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT client_id FROM active_dialogs WHERE operator_id = ?", (operator_id,))
@@ -412,7 +555,6 @@ def close_all_dialogs_for_operator(operator_id: int) -> List[int]:
 
 
 def close_active_dialog_for_client(client_id: int) -> Optional[int]:
-    """Закрывает диалог со стороны клиента."""
     operator_id = get_active_dialog_for_client(client_id)
     if operator_id:
         with get_connection() as conn:
@@ -431,7 +573,6 @@ def save_chat_message(
     text: str,
     media_type: str = "text"
 ):
-    """Сохраняет сообщение в историю переписки с клиентом."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -443,7 +584,6 @@ def save_chat_message(
 
 
 def get_chat_history(client_id: int, limit: int = 20) -> List[Dict[str, Any]]:
-    """Возвращает последние сообщения переписки с клиентом в хронологическом порядке."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -456,4 +596,3 @@ def get_chat_history(client_id: int, limit: int = 20) -> List[Dict[str, Any]]:
             ) ORDER BY id ASC
         """, (client_id, limit))
         return [dict(row) for row in cursor.fetchall()]
-
