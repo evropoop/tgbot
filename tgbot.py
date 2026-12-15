@@ -50,12 +50,99 @@ def _load_env_file():
 
 _load_env_file()
 
-# ================== НАСТРОЙКА ЛОГОВ ==================
+# ================== НАСТРОЙКА ЛОГОВ И АНАЛИТИКИ ВОРОНКИ ==================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+FUNNEL_STEP_LABELS: Dict[str, str] = {
+    "start": "Вход /start",
+    "greeting": "Показано приветствие",
+    "survey_start": "Нажата кнопка «Начать»",
+    "show_q1": "Вопрос 1 (Что беспокоит)",
+    "show_q2": "Вопрос 2 (Тип кожи)",
+    "show_q3": "Вопрос 3 (Солнце)",
+    "show_q4": "Вопрос 4 (В течение дня)",
+    "show_q5": "Вопрос 5 (Острые состояния)",
+    "show_q6": "Вопрос 6 (Лицо утром)",
+    "show_q7": "Вопрос 7 (Привычки)",
+    "show_q8": "Вопрос 8 (Противопоказания)",
+    "show_q9": "Вопрос 9 (Хронические)",
+    "show_q10": "Вопрос 10 (Препараты/БАДы)",
+    "show_q10_detail": "Вопрос 10.1 (Уточнение БАДы)",
+    "show_q11": "Вопрос 11 (Аллергии)",
+    "show_q11_detail": "Вопрос 11.1 (Уточнение аллергии)",
+    "show_q12": "Вопрос 12 (Процедуры)",
+    "show_q13": "Вопрос 13 (Домашний уход)",
+    "show_q13_1": "Вопрос 13.1 (Средства на полке)",
+    "show_q14": "Вопрос 14 (Опыт с активами)",
+    "show_q15": "Вопрос 15 (Бюджет)",
+    "show_q16": "Вопрос 16 (Имя)",
+    "show_q17": "Вопрос 17 (Возраст)",
+    "show_q18": "Вопрос 18 (Город)",
+    "show_q19": "Вопрос 19 (Контакт)",
+    "survey_done": "Анкета 1–19 завершена",
+    "voice_sent": "Отправлено голосовое",
+    "voice_error": "Ошибка отправки голосового",
+    "voice_reply": "Ответ на голосовое",
+    "pay_screen": "Показан вопрос про 1 500 ₽",
+    "pay_yes": "Нажато «Да, готова» (1 500 ₽)",
+    "pay_details": "Нажато «Уточнить детали»",
+    "pay_question": "Нажато «Уточнить свой вопрос в ЛС»",
+    "pay_no": "ОТВАЛ: «Нет, не готова» (1 500 ₽)",
+    "pay_reconsider": "Возврат к вопросу 1 500 ₽",
+    "pm_button_sent": "Выдана кнопка «ОТПРАВИТЬ АНКЕТУ»",
+    "specialist_forwarded": "Анкета отправлена специалисту",
+    "back": "Возврат «Назад»",
+    "validation_fail": "Ошибка ввода на шаге",
+    "pay_text_instead_of_btn": "Текст вместо кнопки 1 500 ₽",
+    "private_msg": "Сообщение в ЛС боту",
+}
+
+
+def log_funnel(
+    user_id: int,
+    username: Optional[str],
+    step_key: str,
+    detail: str = "",
+    save_db: bool = True,
+):
+    """Пишет подписанный лог воронки в консоль и фиксирует шаг в БД для /stats."""
+    label = FUNNEL_STEP_LABELS.get(step_key, step_key)
+    u_tag = f"@{username}" if username else f"id:{user_id}"
+    clean_detail = (detail or "").replace("\n", " ").strip()
+    detail_part = f" | {clean_detail[:200]}" if clean_detail else ""
+    logger.info(f"[ВОРОНКА] [{step_key}] {label} | user={user_id} ({u_tag}){detail_part}")
+    if save_db and user_id:
+        try:
+            db.log_funnel_step(user_id, username, step_key, label, clean_detail[:300])
+        except Exception as e:
+            logger.debug(f"Не удалось записать шаг воронки в БД: {e}")
+
+
+def log_funnel_from_message(
+    message: types.Message,
+    step_key: str,
+    detail: str = "",
+    user: Optional[types.User] = None,
+    save_db: bool = True,
+):
+    """Безопасно извлекает user_id и username клиента даже при вызове из callback.message."""
+    if user is not None:
+        uid = user.id
+        uname = user.username
+    elif message.chat and message.chat.type == "private":
+        uid = message.chat.id
+        uname = message.chat.username
+    elif message.from_user:
+        uid = message.from_user.id
+        uname = message.from_user.username
+    else:
+        uid = 0
+        uname = None
+    log_funnel(uid, uname, step_key, detail=detail, save_db=save_db)
 
 # ================== КОНФИГУРАЦИЯ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -786,6 +873,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
     db.upsert_user_basic(user_id, username=username)
 
     if db.is_survey_completed(user_id):
+        log_funnel(user_id, username, "start", "повторный вход (анкета уже заполнена)")
         await message.answer(
             "Здравствуйте! Ваша анкета уже принята.\n\n"
             "Если вы хотите пройти анкету заново, нажмите кнопку ниже:",
@@ -795,12 +883,14 @@ async def cmd_start(message: types.Message, state: FSMContext):
         )
         return
 
+    log_funnel(user_id, username, "start", "новый вход")
     await state.clear()
     await send_start_greeting(message, state)
 
 
 async def send_start_greeting(message: types.Message, state: FSMContext):
     await state.set_state(Form.waiting_for_start)
+    log_funnel_from_message(message, "greeting", "экран приветствия с кнопкой")
     caption = (
         "Привет. Я — Мария Мирославская.\n"
         "Здесь мы заканчиваем с хаосом в уходе. Только точная биохимия и доказательная космецевтика.\n\n"
@@ -821,6 +911,12 @@ async def send_start_greeting(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data.in_(["start_survey", "restart_survey"]))
 async def process_start_survey(callback: types.CallbackQuery, state: FSMContext):
+    log_funnel(
+        callback.from_user.id,
+        callback.from_user.username,
+        "survey_start",
+        f"кнопка={callback.data}"
+    )
     await state.clear()
     await state.update_data(
         current_q="q1",
@@ -838,6 +934,12 @@ async def process_start_survey(callback: types.CallbackQuery, state: FSMContext)
 
 @dp.message(StateFilter(Form.waiting_for_start), F.text.in_(["▶️ СТАРТ", "СТАРТ", "Старт"]))
 async def process_start_text(message: types.Message, state: FSMContext):
+    log_funnel(
+        message.from_user.id,
+        message.from_user.username,
+        "survey_start",
+        f"текст={message.text}"
+    )
     await state.clear()
     await state.update_data(
         current_q="q1",
@@ -857,6 +959,7 @@ async def render_current_question(message: types.Message, state: FSMContext):
 
     q_cfg = SURVEY_STEPS[q_id]
     q_type = q_cfg["type"]
+    log_funnel_from_message(message, f"show_{q_id}", f"тип={q_type}")
     header = q_cfg.get("step_header", "")
     text = f"<b>{html.escape(header)}</b>\n\n{html.escape(q_cfg['text'])}" if header else html.escape(q_cfg["text"])
 
@@ -974,7 +1077,9 @@ async def handle_nav_back_callback(callback: types.CallbackQuery, state: FSMCont
         await callback.answer()
         return
 
+    current_q = data.get("current_q", "?")
     prev_q = history_stack.pop()
+    log_funnel(callback.from_user.id, callback.from_user.username, "back", f"{current_q} -> {prev_q}")
     await state.update_data(current_q=prev_q, history_stack=history_stack)
     try:
         await callback.message.delete()
@@ -1005,6 +1110,7 @@ async def handle_option_click(callback: types.CallbackQuery, state: FSMContext):
         selected_indices[q_id] = [idx]
         chosen_label, chosen_tag = options[idx]
         answers[q_id] = chosen_label
+        log_funnel(callback.from_user.id, callback.from_user.username, f"ans_{q_id}", chosen_label, save_db=False)
 
         update_payload: Dict[str, Any] = {
             "selected_indices": selected_indices,
@@ -1031,6 +1137,7 @@ async def handle_option_click(callback: types.CallbackQuery, state: FSMContext):
         # Выбран взаимоисключающий вариант -> очищаем остальные и сразу идём дальше
         selected_indices[q_id] = [idx]
         answers[q_id] = options[idx][0]
+        log_funnel(callback.from_user.id, callback.from_user.username, f"ans_{q_id}", options[idx][0], save_db=False)
         await state.update_data(selected_indices=selected_indices, answers=answers)
         try:
             await callback.message.delete()
@@ -1078,6 +1185,7 @@ async def handle_multi_done(callback: types.CallbackQuery, state: FSMContext):
     options = q_cfg["options"]
     answers: Dict[str, Any] = dict(data.get("answers", {}))
     answers[q_id] = ", ".join(options[i][0] for i in chosen if 0 <= i < len(options))
+    log_funnel(callback.from_user.id, callback.from_user.username, f"ans_{q_id}", answers[q_id], save_db=False)
 
     await state.update_data(answers=answers)
     try:
@@ -1098,6 +1206,7 @@ async def handle_skip_detail(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
+    log_funnel(callback.from_user.id, callback.from_user.username, f"ans_{q_id}", "пропущено", save_db=False)
     try:
         await callback.message.delete()
     except Exception:
@@ -1120,6 +1229,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
         history_stack: List[str] = list(data.get("history_stack", []))
         if history_stack:
             prev_q = history_stack.pop()
+            log_funnel(message.from_user.id, message.from_user.username, "back", f"{q_id} -> {prev_q}")
             await state.update_data(current_q=prev_q, history_stack=history_stack)
             rm_msg = await message.answer("Возвращаемся к предыдущему вопросу...", reply_markup=ReplyKeyboardRemove())
             try:
@@ -1135,6 +1245,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     if q_id == "q19":
         contact_value = ""
         if message.voice or message.audio or message.video_note:
+            log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q19: прислано ГС/медиа вместо контакта")
             await message.answer(
                 "🎙 Голосовые сообщения здесь не принимаются — пожалуйста, напишите ваш контакт текстом "
                 "(номер телефона или @miroslavskayaboks) либо нажмите кнопку «📱 Поделиться контактом» 👇"
@@ -1148,12 +1259,14 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
         elif message.text and len(message.text.strip()) >= 3:
             contact_value = message.text.strip()[:120]
         else:
+            log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q19: некорректный формат контакта")
             await message.answer(
                 "Пожалуйста, нажмите кнопку «📱 Поделиться контактом» или напишите номер телефона / @miroslavskayaboks:"
             )
             return
 
         answers["q19"] = contact_value
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q19", "контакт сохранён", save_db=False)
         await state.update_data(answers=answers, client_contact=contact_value)
         rm_msg = await message.answer("Контакт сохранён ✅", reply_markup=ReplyKeyboardRemove())
         try:
@@ -1165,6 +1278,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
 
     # Если в вопросе со свободным ответом прислали голосовое / аудио / кружок
     if message.voice or message.audio or message.video_note:
+        log_funnel(message.from_user.id, message.from_user.username, "validation_fail", f"{q_id}: прислано ГС/медиа вместо текста")
         await message.answer(
             "🎙 Голосовые сообщения здесь не принимаются — пожалуйста, напишите ваш ответ текстом ✍️"
         )
@@ -1172,6 +1286,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
 
     # Остальные текстовые вопросы требуют текстового сообщения
     if not message.text or not message.text.strip():
+        log_funnel(message.from_user.id, message.from_user.username, "validation_fail", f"{q_id}: пустой/нетекстовый ответ")
         await message.answer("Пожалуйста, напишите ответ текстом:")
         return
 
@@ -1180,6 +1295,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     if q_id == "q10_detail":
         base_q10 = answers.get("q10", "Принимаю препараты/БАДы")
         answers["q10"] = f"{base_q10} — {raw_text[:250]}"
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q10_detail", f"len={len(raw_text)}", save_db=False)
         await state.update_data(answers=answers, medical_note=raw_text[:250])
         next_q = get_next_question_id("q10_detail")
         await advance_to_next(message, state, next_q)
@@ -1188,6 +1304,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     if q_id == "q11_detail":
         base_q11 = answers.get("q11", "Есть аллергия")
         answers["q11"] = f"{base_q11} — {raw_text[:250]}"
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q11_detail", f"len={len(raw_text)}", save_db=False)
         await state.update_data(answers=answers, allergy_note=raw_text[:250])
         next_q = get_next_question_id("q11_detail")
         await advance_to_next(message, state, next_q)
@@ -1196,10 +1313,12 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     if q_id == "q16":
         clean_name = re.sub(r"[^a-zA-Zа-яА-ЯёЁ\s-]", "", raw_text).strip()
         if len(clean_name) < 2:
+            log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q16: некорректное имя")
             await message.answer("Пожалуйста, введите имя буквами (минимум 2 символа):")
             return
         user_name = clean_name[:30].title()
         answers["q16"] = user_name
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q16", user_name, save_db=False)
         db.upsert_user_basic(message.from_user.id, username=message.from_user.username, user_name=user_name)
         await state.update_data(answers=answers, user_name=user_name)
         await advance_to_next(message, state, get_next_question_id("q16"))
@@ -1208,25 +1327,30 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
     if q_id == "q17":
         digits = re.sub(r"\D", "", raw_text)
         if not digits or not (10 <= int(digits) <= 105):
+            log_funnel(message.from_user.id, message.from_user.username, "validation_fail", f"q17: некорректный возраст ({raw_text[:30]})")
             await message.answer("Пожалуйста, укажите возраст полных лет числом (например, 29):")
             return
         answers["q17"] = f"{digits} лет"
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q17", f"{digits} лет", save_db=False)
         await state.update_data(answers=answers, client_age=digits)
         await advance_to_next(message, state, get_next_question_id("q17"))
         return
 
     if q_id == "q18":
         if len(raw_text) < 2:
+            log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q18: слишком короткий город")
             await message.answer("Пожалуйста, укажите ваш город проживания:")
             return
         city = raw_text[:80]
         answers["q18"] = city
+        log_funnel(message.from_user.id, message.from_user.username, "ans_q18", city, save_db=False)
         await state.update_data(answers=answers, client_city=city)
         await advance_to_next(message, state, get_next_question_id("q18"))
         return
 
     # q13_1 и q14
     answers[q_id] = raw_text[:1000]
+    log_funnel(message.from_user.id, message.from_user.username, f"ans_{q_id}", f"len={len(raw_text)}", save_db=False)
     await state.update_data(answers=answers)
     await advance_to_next(message, state, get_next_question_id(q_id))
 
@@ -1274,6 +1398,7 @@ async def complete_survey_and_send_voice(message: types.Message, state: FSMConte
     )
 
     logger.info(f"✅ Анкета Заявка №{app_id} сохранена для пользователя {user_id} ({user_name}), voice_tag={voice_tag}")
+    log_funnel(user_id, username, "survey_done", f"Заявка №{app_id}, уход={voice_tag}, противопоказания={has_contra}")
 
     # 1. Сообщение перед голосовым строго по ТЗ
     await message.answer("Сейчас запишу вам голосовое, в конце будет вопрос, ответьте на него")
@@ -1300,11 +1425,21 @@ async def complete_survey_and_send_voice(message: types.Message, state: FSMConte
         if voice_path and os.path.isfile(voice_path):
             try:
                 await message.answer_voice(voice=FSInputFile(voice_path))
+                voice_sent = True
             except Exception as ve:
                 logger.warning(f"Ошибка answer_voice ({ve}), пробуем answer_audio...")
-                await message.answer_audio(audio=FSInputFile(voice_path))
+                try:
+                    await message.answer_audio(audio=FSInputFile(voice_path))
+                    voice_sent = True
+                except Exception as ae:
+                    logger.error(f"Ошибка answer_audio ({ae}) для {voice_tag}")
         else:
             logger.error(f"Файл голосового сообщения не найден для тега {voice_tag}: {voice_path}")
+
+    if voice_sent:
+        log_funnel(user_id, username, "voice_sent", f"Заявка №{app_id}, tag={voice_tag}")
+    else:
+        log_funnel(user_id, username, "voice_error", f"Заявка №{app_id}, tag={voice_tag}")
 
     # 4. Переводим клиентку в ожидание ответа на вопрос из голосового
     await state.set_state(Form.waiting_for_voice_reply)
@@ -1434,6 +1569,7 @@ async def finalize_paid_lead_to_specialist(
 
     try:
         await target_message.answer(final_text, reply_markup=final_kb)
+        log_funnel(user_id, ctx["username"], "pm_button_sent", f"Заявка №{app_id}, статус={payment_status_label}, fallback={used_fallback}")
     except TelegramBadRequest as e:
         logger.warning(f"TelegramBadRequest при отправке финальной кнопки ({e}), переключаемся на короткую ссылку")
         used_fallback = True
@@ -1449,6 +1585,7 @@ async def finalize_paid_lead_to_specialist(
                 [InlineKeyboardButton(text="ОТПРАВИТЬ АНКЕТУ", url=safe_url)]
             ])
         )
+        log_funnel(user_id, ctx["username"], "pm_button_sent", f"Заявка №{app_id}, статус={payment_status_label}, fallback=True(TelegramBadRequest)")
 
     try:
         await forward_full_survey_to_specialist(
@@ -1462,6 +1599,7 @@ async def finalize_paid_lead_to_specialist(
             contra_flag=ctx["contra_flag"],
             used_fallback=used_fallback,
         )
+        log_funnel(user_id, ctx["username"], "specialist_forwarded", f"Заявка №{app_id}, статус={payment_status_label}")
         if ctx.get("voice_reply_msg_id") and ctx.get("voice_reply_chat_id"):
             for oid in get_target_operators():
                 try:
@@ -1501,6 +1639,13 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         msg_id_to_copy = message.message_id
         chat_id_to_copy = message.chat.id
 
+    log_funnel(
+        user_id,
+        message.from_user.username,
+        "voice_reply",
+        f"Заявка №{app_id}, тип={message.content_type}, len={len(reply_text)}"
+    )
+
     # Сохраняем ответ в БД
     db.update_application_voice_reply(app_id, user_id, reply_text)
     db.save_chat_message(
@@ -1521,6 +1666,7 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
     )
 
     await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+    log_funnel(user_id, message.from_user.username, "pay_screen", f"Заявка №{app_id}")
 
 
 @dp.callback_query(F.data.startswith("pay_ready:"))
@@ -1537,16 +1683,19 @@ async def handle_payment_ready_callback(callback: types.CallbackQuery, state: FS
             pass
 
     if action == "yes":
+        log_funnel(user.id, user.username, "pay_yes", "готова оплатить 1 500 ₽")
         await callback.answer()
         await finalize_paid_lead_to_specialist(callback.message, state, user, "Да, готова")
         return
 
     if action == "question":
+        log_funnel(user.id, user.username, "pay_question", "переход в ЛС для уточнения вопроса")
         await callback.answer()
         await finalize_paid_lead_to_specialist(callback.message, state, user, "Хочу сначала уточнить детали")
         return
 
     if action == "details":
+        log_funnel(user.id, user.username, "pay_details", "открыла карточку деталей 1 500 ₽")
         await state.set_state(Form.waiting_for_payment_ready)
         await callback.answer()
         await callback.message.answer(
@@ -1560,6 +1709,7 @@ async def handle_payment_ready_callback(callback: types.CallbackQuery, state: FS
         data = await state.get_data()
         user_info = db.get_user(user.id) or {}
         app_id = data.get("application_id") or user_info.get("application_id")
+        log_funnel(user.id, user.username, "pay_no", f"Заявка №{app_id} — отказ от 1 500 ₽")
         db.update_application_payment_status(app_id, user.id, "Нет, не готова")
         await state.clear()
         await callback.answer()
@@ -1572,6 +1722,12 @@ async def handle_payment_ready_callback(callback: types.CallbackQuery, state: FS
 @dp.callback_query(F.data == "reconsider_paid_review")
 async def handle_reconsider_paid_review(callback: types.CallbackQuery, state: FSMContext):
     user_info = db.get_user(callback.from_user.id) or {}
+    log_funnel(
+        callback.from_user.id,
+        callback.from_user.username,
+        "pay_reconsider",
+        f"Заявка №{user_info.get('application_id')}"
+    )
     await state.set_state(Form.waiting_for_payment_ready)
     await state.update_data(application_id=user_info.get("application_id"))
     try:
@@ -1580,10 +1736,17 @@ async def handle_reconsider_paid_review(callback: types.CallbackQuery, state: FS
         pass
     await callback.answer()
     await callback.message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+    log_funnel(callback.from_user.id, callback.from_user.username, "pay_screen", "повторный показ после отказа")
 
 
 @dp.message(StateFilter(Form.waiting_for_payment_ready))
 async def process_payment_ready_text(message: types.Message):
+    log_funnel(
+        message.from_user.id,
+        message.from_user.username,
+        "pay_text_instead_of_btn",
+        (message.text or f"[{message.content_type}]")[:100]
+    )
     await message.answer(
         f"Пожалуйста, выберите один из вариантов кнопкой ниже 👇\n\n{PAYMENT_READY_TEXT}",
         reply_markup=get_payment_ready_keyboard(),
@@ -1647,6 +1810,54 @@ async def cmd_export_csv(message: types.Message):
         document=doc,
         caption=f"📊 Выгрузка заявок ({len(rows)} шт.). В колонке «Красный флаг» отмечены клиенты с противопоказаниями."
     )
+
+
+@dp.message(Command("stats", "funnel"))
+async def cmd_funnel_stats(message: types.Message):
+    """Показывает оператору воронку прохождения анкеты и точки отвала по шагам."""
+    if not message.from_user or not is_operator(message.from_user.id):
+        return
+
+    stats = db.get_funnel_stats()
+    total_users = stats["total_users"]
+    unique_by_step = stats["unique_by_step"]
+    stuck_counts = stats["stuck_counts"]
+
+    if not total_users:
+        await message.answer(
+            "📊 По воронке пока нет накопленных событий (статистика начинает собираться с момента включения логирования)."
+        )
+        return
+
+    ordered_keys = [
+        "start", "greeting", "survey_start",
+        "show_q1", "show_q2", "show_q3", "show_q4", "show_q5",
+        "show_q6", "show_q7", "show_q8", "show_q9",
+        "show_q10", "show_q10_detail", "show_q11", "show_q11_detail",
+        "show_q12", "show_q13", "show_q13_1", "show_q14", "show_q15",
+        "show_q16", "show_q17", "show_q18", "show_q19",
+        "survey_done", "voice_sent", "voice_reply",
+        "pay_screen", "pay_yes", "pay_details", "pay_question", "pay_no",
+        "pm_button_sent",
+    ]
+
+    lines = [f"📊 <b>ВОРОНКА БОТА «АНКЕТА»</b> (всего зашло: <b>{total_users}</b>)\n"]
+    for key in ordered_keys:
+        cnt = unique_by_step.get(key, 0)
+        if cnt == 0 and key in ("show_q10_detail", "show_q11_detail", "show_q13_1", "pay_details", "pay_question"):
+            continue
+        pct = round((cnt / total_users) * 100) if total_users else 0
+        label = FUNNEL_STEP_LABELS.get(key, key)
+        lines.append(f"• {html.escape(label)}: <b>{cnt}</b> ({pct}%)")
+
+    lines.append("\n📉 <b>Где сейчас остановились / отвалились пользователи:</b>")
+    for key, cnt in list(stuck_counts.items())[:12]:
+        label = FUNNEL_STEP_LABELS.get(key, key)
+        lines.append(f"• {html.escape(label)}: <b>{cnt}</b> чел.")
+
+    text = "\n".join(lines)
+    for part in split_message_text(text, 4000):
+        await message.answer(part, parse_mode="HTML")
 
 
 @dp.message(F.voice, F.caption.regexp(r"^/set_voice\s+[123]$"))
@@ -1744,6 +1955,7 @@ async def handle_private_message(message: types.Message, state: FSMContext):
         return
 
     if not db.is_survey_completed(sender_id):
+        log_funnel(sender_id, message.from_user.username, "private_msg", "без завершённой анкеты")
         await message.answer("Чтобы начать, пожалуйста, нажмите /start для прохождения разбора кожи.")
         return
 
@@ -1751,14 +1963,19 @@ async def handle_private_message(message: types.Message, state: FSMContext):
     p_status = user_info.get("payment_status") or ""
 
     if p_status == "Нет, не готова":
+        log_funnel(sender_id, message.from_user.username, "private_msg", "после отказа на 1 500 ₽ (без ЛС)")
         await message.answer(PAID_DECLINE_TEXT, reply_markup=get_payment_decline_keyboard())
         return
 
     if p_status not in ("Да, готова", "Хочу сначала уточнить детали"):
+        log_funnel(sender_id, message.from_user.username, "private_msg", "не пройден фильтр 1 500 ₽ -> повторный показ")
         await state.set_state(Form.waiting_for_payment_ready)
         await state.update_data(application_id=user_info.get("application_id"))
         await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+        log_funnel(sender_id, message.from_user.username, "pay_screen", "восстановлен после сообщения в ЛС")
         return
+
+    log_funnel(sender_id, message.from_user.username, "private_msg", f"повторная выдача кнопки ЛС (status={p_status})")
 
     clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
     kb_to_maria = InlineKeyboardMarkup(inline_keyboard=[

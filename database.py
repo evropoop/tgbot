@@ -178,6 +178,25 @@ def init_db():
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_history_client ON chat_history(client_id)
         """)
+
+        # Таблица событий воронки для аналитики отвалов по шагам
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS funnel_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                step_key TEXT NOT NULL,
+                step_label TEXT,
+                detail TEXT,
+                created_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_funnel_user_step ON funnel_events(user_id, step_key)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_funnel_created ON funnel_events(created_at)
+        """)
         conn.commit()
     logger.info("База данных tgbot.db инициализирована.")
 
@@ -620,3 +639,66 @@ def get_chat_history(client_id: int, limit: int = 20) -> List[Dict[str, Any]]:
             ) ORDER BY id ASC
         """, (client_id, limit))
         return [dict(row) for row in cursor.fetchall()]
+
+
+# ================== АНАЛИТИКА ВОРОНКИ (ОТВАЛЫ ПО ШАГАМ) ==================
+
+def log_funnel_step(
+    user_id: int,
+    username: Optional[str],
+    step_key: str,
+    step_label: str = "",
+    detail: str = "",
+):
+    """Записывает прохождение шага воронки в таблицу funnel_events."""
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO funnel_events (user_id, username, step_key, step_label, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (user_id, username, step_key, step_label, detail[:500] if detail else "", now))
+        conn.commit()
+
+
+def get_funnel_stats() -> Dict[str, Any]:
+    """
+    Возвращает статистику воронки:
+    - unique_by_step: dict[step_key -> count уникальных пользователей]
+    - stuck_counts: dict[step_key -> count пользователей, у кого это последний шаг]
+    - total_users: всего уникальных пользователей в событиях
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM funnel_events")
+        total_row = cursor.fetchone()
+        total_users = total_row["cnt"] if total_row else 0
+
+        cursor.execute("""
+            SELECT step_key, COUNT(DISTINCT user_id) AS cnt
+            FROM funnel_events
+            GROUP BY step_key
+        """)
+        unique_by_step = {row["step_key"]: row["cnt"] for row in cursor.fetchall()}
+
+        # Последний шаг для каждого пользователя (исключаем вспомогательные события вроде back / validation_fail)
+        cursor.execute("""
+            SELECT f1.step_key, COUNT(*) AS cnt
+            FROM funnel_events f1
+            INNER JOIN (
+                SELECT user_id, MAX(id) AS max_id
+                FROM funnel_events
+                WHERE step_key NOT IN ('back', 'validation_fail', 'pay_text_instead_of_btn', 'private_msg')
+                GROUP BY user_id
+            ) f2 ON f1.id = f2.max_id
+            GROUP BY f1.step_key
+            ORDER BY cnt DESC
+        """)
+        stuck_counts = {row["step_key"]: row["cnt"] for row in cursor.fetchall()}
+
+    return {
+        "total_users": total_users,
+        "unique_by_step": unique_by_step,
+        "stuck_counts": stuck_counts,
+    }
