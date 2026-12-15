@@ -146,6 +146,53 @@ class Form(StatesGroup):
     survey_step = State()
     waiting_for_text = State()
     waiting_for_voice_reply = State()
+    waiting_for_payment_ready = State()
+
+
+# ================== КВАЛИФИКАЦИЯ НА СТАРТОВЫЙ РАЗБОР (1 500 ₽) ==================
+PAYMENT_READY_TEXT = (
+    "Стартовый разбор — это консультация с подробным анализом вашей кожи и средств: "
+    "что оставить, что убрать, что делать дальше. Стоимость — 1 500 ₽.\n\n"
+    "Готовы ли вы оплатить стартовый разбор?"
+)
+
+PAYMENT_DETAILS_TEXT = (
+    "📌 <b>Что входит в «Стартовый разбор» (1 500 ₽):</b>\n"
+    "• Подробный анализ вашей кожи по анкете;\n"
+    "• Разбор текущих средств: что оставить, что убрать;\n"
+    "• Пошаговый план, что делать дальше в уходе.\n\n"
+    "Формат: личная консультация в переписке после отправки анкеты.\n\n"
+    "Готовы ли вы продолжить?"
+)
+
+PAID_DECLINE_TEXT = (
+    "Спасибо за честность 🤍\n\n"
+    "Личная консультация и подробный разбор ваших средств проходят в формате "
+    "«Стартового разбора» (1 500 ₽).\n\n"
+    "Если решите пойти на разбор позже — просто нажмите кнопку ниже 👇"
+)
+
+
+def get_payment_ready_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Да, готова", callback_data="pay_ready:yes")],
+        [InlineKeyboardButton(text="Нет, не готова", callback_data="pay_ready:no")],
+        [InlineKeyboardButton(text="Хочу сначала уточнить детали", callback_data="pay_ready:details")],
+    ])
+
+
+def get_payment_details_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Да, готова (1 500 ₽)", callback_data="pay_ready:yes")],
+        [InlineKeyboardButton(text="💬 Уточнить свой вопрос в ЛС", callback_data="pay_ready:question")],
+        [InlineKeyboardButton(text="Нет, пока не готова", callback_data="pay_ready:no")],
+    ])
+
+
+def get_payment_decline_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Хочу на стартовый разбор (1 500 ₽)", callback_data="reconsider_paid_review")],
+    ])
 
 
 # ================== КОНФИГУРАЦИЯ ВСЕХ 19 ВОПРОСОВ АНКЕТЫ ==================
@@ -505,6 +552,7 @@ def build_readable_survey_blocks(
     contra_flag: str,
     contra_list: str,
     voice_reply: Optional[str] = None,
+    payment_status: Optional[str] = None,
 ) -> str:
     """Формирует единый структурированный текст полной анкеты со всеми 19 вопросами."""
     lines: List[str] = []
@@ -517,6 +565,8 @@ def build_readable_survey_blocks(
 
     tg_handle = f"@{username}" if username else "нет @username"
     lines.append(f"Заявка №{app_id} | ID: {user_id} ({tg_handle})")
+    if payment_status:
+        lines.append(f"💳 Стартовый разбор (1 500 ₽): {payment_status}")
     lines.append("")
 
     # ШАГ 1
@@ -571,6 +621,7 @@ def build_final_button_url(
     app_id: int,
     full_survey_text: str,
     voice_reply: str,
+    payment_status: Optional[str] = None,
 ) -> tuple[str, bool]:
     """
     Формирует ссылку t.me/<operator>?text=... для кнопки [ ОТПРАВИТЬ АНКЕТУ ].
@@ -587,7 +638,8 @@ def build_final_button_url(
         return full_url, False
 
     clean_reply = (voice_reply or "").strip()
-    short_prefix = f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id}). Хочу такой результат: "
+    status_note = f" — {payment_status}" if payment_status else ""
+    short_prefix = f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id}{status_note}). Хочу такой результат: "
     short_text = short_prefix + clean_reply
     short_url = base_url + urllib.parse.quote(short_text)
 
@@ -600,7 +652,7 @@ def build_final_button_url(
             if len(candidate_url) <= MAX_TELEGRAM_URL_LEN:
                 return candidate_url, True
             max_reply_chars -= 30
-        return base_url + urllib.parse.quote(f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id})."), True
+        return base_url + urllib.parse.quote(f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id}{status_note})."), True
 
     return short_url, True
 
@@ -1270,73 +1322,105 @@ async def complete_survey_and_send_voice(message: types.Message, state: FSMConte
 
 
 # ================== ФИНАЛ ВОРОНКИ: ОТВЕТ КЛИЕНТА НА ГОЛОСОВОЕ ==================
-@dp.message(StateFilter(Form.waiting_for_voice_reply))
-async def process_voice_reply(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    user_id = message.from_user.id
+def _load_lead_context(
+    user_id: int,
+    tg_username: Optional[str],
+    tg_first_name: Optional[str],
+    state_data: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Собирает данные заявки из FSM state или БД (устойчиво к перезапуску бота)."""
     user_info = db.get_user(user_id) or {}
+    app_id = state_data.get("application_id") or user_info.get("application_id") or user_id
+    app_row = db.get_application(app_id) if app_id else None
 
-    app_id = data.get("application_id") or user_info.get("application_id") or user_id
-    user_name = data.get("user_name") or user_info.get("user_name") or (message.from_user.first_name or "Клиент")
-    username = message.from_user.username or data.get("username") or user_info.get("username")
-    has_contra = bool(data.get("has_contra") or user_info.get("has_contraindications"))
-    contra_flag = data.get("contra_flag") or user_info.get("contraindications_flag") or (
-        CONTRAINDICATION_RED_FLAG if has_contra else ""
+    user_name = (
+        state_data.get("user_name")
+        or user_info.get("user_name")
+        or tg_first_name
+        or "Клиент"
+    )
+    username = tg_username or state_data.get("username") or user_info.get("username")
+    has_contra = bool(state_data.get("has_contra") or user_info.get("has_contraindications"))
+    contra_flag = (
+        state_data.get("contra_flag")
+        or user_info.get("contraindications_flag")
+        or (CONTRAINDICATION_RED_FLAG if has_contra else "")
+    )
+    contra_list = (
+        state_data.get("contra_list")
+        or (app_row.get("contraindications_list") if app_row else "")
+        or ""
     )
 
-    app_row = db.get_application(app_id) if app_id else None
-    contra_list = data.get("contra_list") or (app_row.get("contraindications_list") if app_row else "")
-
-    answers = data.get("answers")
-    if not answers and user_info.get("answers_json"):
-        try:
-            answers = json.loads(user_info["answers_json"])
-        except Exception:
-            answers = {}
+    answers = state_data.get("answers")
+    if not answers:
+        raw_ans = (app_row.get("answers_json") if app_row else None) or user_info.get("answers_json")
+        if raw_ans:
+            try:
+                answers = json.loads(raw_ans)
+            except Exception:
+                answers = {}
     answers = answers or {}
 
-    analysis_text = data.get("analysis_text") or user_info.get("analysis_text") or ""
-
-    # Фиксируем текст ответа клиентки
-    if message.text:
-        reply_text = message.text.strip()
-    elif message.voice:
-        reply_text = "Голосовой ответ записан в боте"
-    elif message.video_note:
-        reply_text = "Видеоответ (кружок) записан в боте"
-    else:
-        reply_text = (message.caption or f"[{message.content_type}]").strip()
-
-    # Сохраняем ответ в БД
-    db.update_application_voice_reply(app_id, user_id, reply_text)
-    db.save_chat_message(
-        client_id=user_id,
-        sender_type="client",
-        sender_id=user_id,
-        text=reply_text,
-        media_type=str(message.content_type or "text")
+    analysis_text = state_data.get("analysis_text") or user_info.get("analysis_text") or ""
+    voice_reply = (
+        state_data.get("voice_reply")
+        or (app_row.get("voice_reply") if app_row else None)
+        or user_info.get("voice_reply")
+        or ""
     )
 
+    return {
+        "app_id": app_id,
+        "user_id": user_id,
+        "user_name": user_name,
+        "username": username,
+        "has_contra": has_contra,
+        "contra_flag": contra_flag,
+        "contra_list": contra_list,
+        "answers": answers,
+        "analysis_text": analysis_text,
+        "voice_reply": voice_reply,
+        "voice_reply_msg_id": state_data.get("voice_reply_msg_id"),
+        "voice_reply_chat_id": state_data.get("voice_reply_chat_id"),
+    }
+
+
+async def finalize_paid_lead_to_specialist(
+    target_message: types.Message,
+    state: FSMContext,
+    user: types.User,
+    payment_status_label: str,
+):
+    """Сохраняет статус готовности к оплате, выдает кнопку в ЛС и пересылает анкету специалисту."""
+    data = await state.get_data()
+    ctx = _load_lead_context(user.id, user.username, user.first_name, data)
+
+    app_id = ctx["app_id"]
+    user_id = ctx["user_id"]
+    reply_text = ctx["voice_reply"]
+
+    db.update_application_payment_status(app_id, user_id, payment_status_label)
     await state.clear()
 
-    # Склеиваем полную анкету + ответ на голосовое + уникальный номер Заявка №... / ID
     full_survey_text = build_readable_survey_blocks(
         app_id=app_id,
         user_id=user_id,
-        username=username,
-        answers=answers,
-        has_contra=has_contra,
-        contra_flag=contra_flag,
-        contra_list=contra_list,
+        username=ctx["username"],
+        answers=ctx["answers"],
+        has_contra=ctx["has_contra"],
+        contra_flag=ctx["contra_flag"],
+        contra_list=ctx["contra_list"],
         voice_reply=reply_text,
+        payment_status=payment_status_label,
     )
 
-    # Проверяем лимит символов ссылки t.me/...?text=... и применяем техническую страховку при необходимости
     button_url, used_fallback = build_final_button_url(
         operator_username=OPERATOR_PERSONAL_USERNAME,
         app_id=app_id,
         full_survey_text=full_survey_text,
         voice_reply=reply_text,
+        payment_status=payment_status_label,
     )
 
     final_text = (
@@ -1349,42 +1433,161 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
     ])
 
     try:
-        await message.answer(final_text, reply_markup=final_kb)
+        await target_message.answer(final_text, reply_markup=final_kb)
     except TelegramBadRequest as e:
-        # Дополнительная страховка на случай отклонения URL со стороны Telegram API
         logger.warning(f"TelegramBadRequest при отправке финальной кнопки ({e}), переключаемся на короткую ссылку")
         used_fallback = True
         clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
-        short_msg = f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id}). Хочу такой результат: {reply_text[:200]}"
+        short_msg = (
+            f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id} — {payment_status_label}). "
+            f"Хочу такой результат: {reply_text[:180]}"
+        )
         safe_url = f"https://t.me/{clean_op}?text=" + urllib.parse.quote(short_msg)
-        await message.answer(
+        await target_message.answer(
             final_text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="ОТПРАВИТЬ АНКЕТУ", url=safe_url)]
             ])
         )
 
-    # Пересылаем полную анкету специалисту в рабочий канал/личку (обязательно при used_fallback и как карточка заявки)
     try:
         await forward_full_survey_to_specialist(
             app_id=app_id,
             user_id=user_id,
-            user_name=user_name,
-            username=username,
+            user_name=ctx["user_name"],
+            username=ctx["username"],
             full_survey_text=full_survey_text,
-            analysis_text=analysis_text,
-            has_contra=has_contra,
-            contra_flag=contra_flag,
+            analysis_text=ctx["analysis_text"],
+            has_contra=ctx["has_contra"],
+            contra_flag=ctx["contra_flag"],
             used_fallback=used_fallback,
         )
-        if not message.text:
+        if ctx.get("voice_reply_msg_id") and ctx.get("voice_reply_chat_id"):
             for oid in get_target_operators():
                 try:
-                    await bot.copy_message(chat_id=oid, from_chat_id=message.chat.id, message_id=message.message_id)
+                    await bot.copy_message(
+                        chat_id=oid,
+                        from_chat_id=ctx["voice_reply_chat_id"],
+                        message_id=ctx["voice_reply_msg_id"],
+                    )
                 except Exception:
                     pass
     except Exception as e:
         logger.error(f"Ошибка пересылки заявки №{app_id} специалисту: {e}")
+
+
+@dp.message(StateFilter(Form.waiting_for_voice_reply))
+async def process_voice_reply(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    user_id = message.from_user.id
+    user_info = db.get_user(user_id) or {}
+    app_id = data.get("application_id") or user_info.get("application_id") or user_id
+
+    # Фиксируем текст ответа клиентки
+    if message.text:
+        reply_text = message.text.strip()
+        msg_id_to_copy = None
+        chat_id_to_copy = None
+    elif message.voice:
+        reply_text = "Голосовой ответ записан в боте"
+        msg_id_to_copy = message.message_id
+        chat_id_to_copy = message.chat.id
+    elif message.video_note:
+        reply_text = "Видеоответ (кружок) записан в боте"
+        msg_id_to_copy = message.message_id
+        chat_id_to_copy = message.chat.id
+    else:
+        reply_text = (message.caption or f"[{message.content_type}]").strip()
+        msg_id_to_copy = message.message_id
+        chat_id_to_copy = message.chat.id
+
+    # Сохраняем ответ в БД
+    db.update_application_voice_reply(app_id, user_id, reply_text)
+    db.save_chat_message(
+        client_id=user_id,
+        sender_type="client",
+        sender_id=user_id,
+        text=reply_text,
+        media_type=str(message.content_type or "text")
+    )
+
+    # Переводим на квалификационный вопрос о готовности к «Стартовому разбору» (1 500 ₽)
+    await state.set_state(Form.waiting_for_payment_ready)
+    await state.update_data(
+        application_id=app_id,
+        voice_reply=reply_text,
+        voice_reply_msg_id=msg_id_to_copy,
+        voice_reply_chat_id=chat_id_to_copy,
+    )
+
+    await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+
+
+@dp.callback_query(F.data.startswith("pay_ready:"))
+async def handle_payment_ready_callback(callback: types.CallbackQuery, state: FSMContext):
+    action = callback.data.split(":", 1)[1]
+    user = callback.from_user
+
+    try:
+        await callback.message.delete()
+    except Exception:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    if action == "yes":
+        await callback.answer()
+        await finalize_paid_lead_to_specialist(callback.message, state, user, "Да, готова")
+        return
+
+    if action == "question":
+        await callback.answer()
+        await finalize_paid_lead_to_specialist(callback.message, state, user, "Хочу сначала уточнить детали")
+        return
+
+    if action == "details":
+        await state.set_state(Form.waiting_for_payment_ready)
+        await callback.answer()
+        await callback.message.answer(
+            PAYMENT_DETAILS_TEXT,
+            parse_mode="HTML",
+            reply_markup=get_payment_details_keyboard(),
+        )
+        return
+
+    if action == "no":
+        data = await state.get_data()
+        user_info = db.get_user(user.id) or {}
+        app_id = data.get("application_id") or user_info.get("application_id")
+        db.update_application_payment_status(app_id, user.id, "Нет, не готова")
+        await state.clear()
+        await callback.answer()
+        await callback.message.answer(PAID_DECLINE_TEXT, reply_markup=get_payment_decline_keyboard())
+        return
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "reconsider_paid_review")
+async def handle_reconsider_paid_review(callback: types.CallbackQuery, state: FSMContext):
+    user_info = db.get_user(callback.from_user.id) or {}
+    await state.set_state(Form.waiting_for_payment_ready)
+    await state.update_data(application_id=user_info.get("application_id"))
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.answer()
+    await callback.message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+
+
+@dp.message(StateFilter(Form.waiting_for_payment_ready))
+async def process_payment_ready_text(message: types.Message):
+    await message.answer(
+        f"Пожалуйста, выберите один из вариантов кнопкой ниже 👇\n\n{PAYMENT_READY_TEXT}",
+        reply_markup=get_payment_ready_keyboard(),
+    )
 
 
 # ================== КОМАНДЫ ОПЕРАТОРА: ЭКСПОРТ ТАБЛИЦЫ И НАСТРОЙКА ГОЛОСОВЫХ ==================
@@ -1414,6 +1617,7 @@ async def cmd_export_csv(message: types.Message):
         "Текущий уход (п.13)",
         "Тег голосового",
         "Ответ на голосовое",
+        "Готовность (1 500 ₽)",
         "Дата",
         "Полные ответы (JSON)",
     ])
@@ -1432,6 +1636,7 @@ async def cmd_export_csv(message: types.Message):
             r.get("care_answer") or "",
             r.get("voice_tag") or "",
             r.get("voice_reply") or "",
+            r.get("payment_status") or "",
             r.get("created_at") or "",
             r.get("answers_json") or "",
         ])
@@ -1540,6 +1745,19 @@ async def handle_private_message(message: types.Message, state: FSMContext):
 
     if not db.is_survey_completed(sender_id):
         await message.answer("Чтобы начать, пожалуйста, нажмите /start для прохождения разбора кожи.")
+        return
+
+    user_info = db.get_user(sender_id) or {}
+    p_status = user_info.get("payment_status") or ""
+
+    if p_status == "Нет, не готова":
+        await message.answer(PAID_DECLINE_TEXT, reply_markup=get_payment_decline_keyboard())
+        return
+
+    if p_status not in ("Да, готова", "Хочу сначала уточнить детали"):
+        await state.set_state(Form.waiting_for_payment_ready)
+        await state.update_data(application_id=user_info.get("application_id"))
+        await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
         return
 
     clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")

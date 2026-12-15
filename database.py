@@ -81,6 +81,7 @@ def init_db():
             ("client_city", "TEXT"),
             ("client_contact", "TEXT"),
             ("voice_reply", "TEXT"),
+            ("payment_status", "TEXT"),
         ]
         for col_name, col_type in new_user_columns:
             try:
@@ -106,10 +107,15 @@ def init_db():
                 answers_json TEXT,
                 analysis_text TEXT,
                 voice_reply TEXT,
+                payment_status TEXT,
                 created_at TEXT,
                 updated_at TEXT
             )
         """)
+        try:
+            cursor.execute("ALTER TABLE applications ADD COLUMN payment_status TEXT")
+        except sqlite3.OperationalError:
+            pass
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_applications_user_id ON applications(user_id)
         """)
@@ -288,11 +294,11 @@ def save_survey_results(
             INSERT INTO users (
                 user_id, username, user_name, survey_completed,
                 application_id, has_contraindications, contraindications_flag,
-                voice_tag, client_age, client_city, client_contact, voice_reply,
+                voice_tag, client_age, client_city, client_contact, voice_reply, payment_status,
                 tags, care_answer, medical_note, allergy_note,
                 answers_json, analysis_text, created_at, updated_at
             )
-            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = COALESCE(excluded.username, users.username),
                 user_name = excluded.user_name,
@@ -305,6 +311,7 @@ def save_survey_results(
                 client_city = excluded.client_city,
                 client_contact = excluded.client_contact,
                 voice_reply = COALESCE(excluded.voice_reply, users.voice_reply),
+                payment_status = NULL,
                 tags = excluded.tags,
                 care_answer = excluded.care_answer,
                 medical_note = excluded.medical_note,
@@ -336,6 +343,23 @@ def update_application_voice_reply(application_id: int, user_id: int, voice_repl
         cursor.execute(
             "UPDATE users SET voice_reply = ?, updated_at = ? WHERE user_id = ?",
             (voice_reply, now, user_id)
+        )
+        conn.commit()
+
+
+def update_application_payment_status(application_id: Optional[int], user_id: int, payment_status: str):
+    """Сохраняет готовность клиента оплатить стартовый разбор (1 500 ₽)."""
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if application_id:
+            cursor.execute(
+                "UPDATE applications SET payment_status = ?, updated_at = ? WHERE id = ?",
+                (payment_status, now, application_id)
+            )
+        cursor.execute(
+            "UPDATE users SET payment_status = ?, updated_at = ? WHERE user_id = ?",
+            (payment_status, now, user_id)
         )
         conn.commit()
 
