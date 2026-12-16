@@ -161,6 +161,7 @@ else:
 
 IMAGE_URL = "https://pbt.storage.yandexcloud.net/cp_upload/3226d6315635f4e60bebd98a6421ea7a_full.jpeg"
 OPERATOR_PERSONAL_USERNAME = os.getenv("OPERATOR_PERSONAL_USERNAME", "miroslavskayaboks").strip().lstrip("@")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/kosmetologmiros").strip() or "https://t.me/kosmetologmiros"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VOICE_DIR = os.path.join(BASE_DIR, "voice_messages")
@@ -262,6 +263,8 @@ PAID_DECLINE_TEXT = (
     "Спасибо за честность 🤍\n\n"
     "Личная консультация и подробный разбор ваших средств проходят в формате "
     "«Стартового разбора» (1 500 ₽).\n\n"
+    "А пока можете заглянуть в мой Telegram-канал — там я регулярно разбираю составы, "
+    "частые ошибки в уходе и показываю реальные кейсы.\n\n"
     "Если решите пойти на разбор позже — просто нажмите кнопку ниже 👇"
 )
 
@@ -285,6 +288,7 @@ def get_payment_details_keyboard() -> InlineKeyboardMarkup:
 def get_payment_decline_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Хочу на стартовый разбор (1 500 ₽)", callback_data="reconsider_paid_review")],
+        [InlineKeyboardButton(text="📢 Перейти в Telegram-канал", url=CHANNEL_URL)],
     ])
 
 
@@ -884,7 +888,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
             "Здравствуйте! Ваша анкета уже принята.\n\n"
             "Если вы хотите пройти анкету заново, нажмите кнопку ниже:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Заполнить анкету заново", callback_data="restart_survey")]
+                [InlineKeyboardButton(text="🔄 Заполнить анкету заново", callback_data="restart_survey")],
+                [InlineKeyboardButton(text="📢 Мой Telegram-канал", url=CHANNEL_URL)],
             ])
         )
         return
@@ -897,8 +902,9 @@ async def cmd_start(message: types.Message, state: FSMContext):
 async def send_start_greeting(message: types.Message, state: FSMContext):
     await state.set_state(Form.waiting_for_start)
     log_funnel_from_message(message, "greeting", "экран приветствия с кнопкой")
+    safe_channel_url = html.escape(CHANNEL_URL, quote=True)
     caption = (
-        "Привет. Я — Мария Мирославская.\n"
+        f'Привет. Я — <a href="{safe_channel_url}">Мария Мирославская</a>.\n'
         "Здесь мы заканчиваем с хаосом в уходе. Только точная биохимия и доказательная космецевтика.\n\n"
         "Сейчас мы соберем ваш анамнез. Этот алгоритм заменяет первичную консультацию, "
         "поэтому отвечайте максимально честно — на базе этих данных я лично составлю ваш разбор кожи.\n\n"
@@ -909,10 +915,10 @@ async def send_start_greeting(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="▶️ Начать разбор кожи", callback_data="start_survey")]
     ])
     try:
-        await message.answer_photo(photo=IMAGE_URL, caption=caption, reply_markup=kb)
+        await message.answer_photo(photo=IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=kb)
     except Exception as e:
         logger.warning(f"Не удалось отправить фото приветствия: {e}")
-        await message.answer(caption, reply_markup=kb)
+        await message.answer(caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=kb)
 
 
 @dp.callback_query(F.data.in_(["start_survey", "restart_survey"]))
