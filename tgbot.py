@@ -888,8 +888,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
             "Здравствуйте! Ваша анкета уже принята.\n\n"
             "Если вы хотите пройти анкету заново, нажмите кнопку ниже:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Заполнить анкету заново", callback_data="restart_survey")],
-                [InlineKeyboardButton(text="📢 Мой Telegram-канал", url=CHANNEL_URL)],
+                [InlineKeyboardButton(text="🔄 Заполнить анкету заново", callback_data="restart_survey")]
             ])
         )
         return
@@ -902,9 +901,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
 async def send_start_greeting(message: types.Message, state: FSMContext):
     await state.set_state(Form.waiting_for_start)
     log_funnel_from_message(message, "greeting", "экран приветствия с кнопкой")
-    safe_channel_url = html.escape(CHANNEL_URL, quote=True)
     caption = (
-        f'Привет. Я — <a href="{safe_channel_url}">Мария Мирославская</a>.\n'
+        "Привет. Я — Мария Мирославская.\n"
         "Здесь мы заканчиваем с хаосом в уходе. Только точная биохимия и доказательная космецевтика.\n\n"
         "Сейчас мы соберем ваш анамнез. Этот алгоритм заменяет первичную консультацию, "
         "поэтому отвечайте максимально честно — на базе этих данных я лично составлю ваш разбор кожи.\n\n"
@@ -915,10 +913,10 @@ async def send_start_greeting(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="▶️ Начать разбор кожи", callback_data="start_survey")]
     ])
     try:
-        await message.answer_photo(photo=IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=kb)
+        await message.answer_photo(photo=IMAGE_URL, caption=caption, reply_markup=kb)
     except Exception as e:
         logger.warning(f"Не удалось отправить фото приветствия: {e}")
-        await message.answer(caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=kb)
+        await message.answer(caption, reply_markup=kb)
 
 
 @dp.callback_query(F.data.in_(["start_survey", "restart_survey"]))
