@@ -366,20 +366,23 @@ async def build_booking_keyboard(
     app_id: int,
     user_id: int,
     question_first: bool = False,
+    result_text: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
-    """Строит клавиатуру ровно из 2 кнопок (оплата брони 500 ₽ + вопрос перед оплатой)."""
+    """Строит клавиатуру ровно из 2 URL-кнопок (оплата брони 500 ₽ + прямой переход в ЛС с вопросом)."""
+    if result_text is None:
+        app_row = db.get_application(app_id) if app_id else None
+        user_row = db.get_user(user_id) or {}
+        result_text = (app_row.get("voice_reply") if app_row else None) or user_row.get("voice_reply") or ""
+
     pay_url = await generate_prodamus_booking_link(app_id, user_id)
+    pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "есть вопрос перед оплатой", result_text)
     question_btn = InlineKeyboardButton(
         text="💬 Есть вопрос перед оплатой",
-        callback_data=f"booking_question:{app_id}"
+        url=pm_url,
     )
-    rows = []
     if pay_url:
         pay_btn = InlineKeyboardButton(text="💳 Внести бронь — 500 ₽", url=pay_url)
-        if question_first:
-            rows = [[question_btn], [pay_btn]]
-        else:
-            rows = [[pay_btn], [question_btn]]
+        rows = [[question_btn], [pay_btn]] if question_first else [[pay_btn], [question_btn]]
     else:
         rows = [[question_btn]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1975,10 +1978,6 @@ async def _process_question_before_payment(
 async def handle_booking_question_callback(callback: types.CallbackQuery, state: FSMContext):
     raw_id = callback.data.split(":", 1)[1]
     app_id = int(raw_id) if raw_id.isdigit() else None
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     await callback.answer()
     await _process_question_before_payment(callback.message, state, callback.from_user, app_id)
 
