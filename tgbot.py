@@ -16,9 +16,11 @@ import json
 import asyncio
 import logging
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Optional, List, Dict, Any, Set
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -31,6 +33,7 @@ from aiogram.types import (
 from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
 
 import database as db
+from prodamus_hmac import HmacHelper, flatten_form, parse_bracket_form
 
 
 # ================== ЗАГРУЗКА .ENV (ЕСЛИ ЕСТЬ) ==================
@@ -87,17 +90,22 @@ FUNNEL_STEP_LABELS: Dict[str, str] = {
     "voice_sent": "Отправлено голосовое",
     "voice_error": "Ошибка отправки голосового",
     "voice_reply": "Ответ на голосовое",
-    "pay_screen": "Показан вопрос про 1 500 ₽",
-    "pay_yes": "Нажато «Да, готова» (1 500 ₽)",
+    "pay_screen": "Показан экран брони (500 ₽)",
+    "pay_yes": "Оплата подтверждена (Prodamus)",
     "pay_details": "Нажато «Уточнить детали»",
-    "pay_question": "Нажато «Уточнить свой вопрос в ЛС»",
-    "pay_no": "ОТВАЛ: «Нет, не готова» (1 500 ₽)",
-    "pay_reconsider": "Возврат к вопросу 1 500 ₽",
-    "pm_button_sent": "Выдана кнопка «ОТПРАВИТЬ АНКЕТУ»",
-    "specialist_forwarded": "Анкета отправлена специалисту",
+    "pay_question": "Нажато «Есть вопрос перед оплатой»",
+    "pay_no": "Отказ от оплаты",
+    "pay_reconsider": "Возврат к оплате",
+    "pm_button_sent": "Выдана кнопка перехода в диалог",
+    "specialist_forwarded": "Анкета отправлена в админ-чат",
+    "push_abandoned": "Отправлен пуш: брошенная анкета",
+    "push_unpaid_1": "Отправлен пуш: неоплата №1",
+    "push_unpaid_2": "Отправлен пуш: неоплата №2",
+    "push_admin_24h": "Отправлен админ-алерт: 24 ч без оплаты",
+    "survey_resumed": "Нажата кнопка «Продолжить анкету»",
     "back": "Возврат «Назад»",
     "validation_fail": "Ошибка ввода на шаге",
-    "pay_text_instead_of_btn": "Текст вместо кнопки 1 500 ₽",
+    "pay_text_instead_of_btn": "Текст вместо кнопки брони 500 ₽",
     "private_msg": "Сообщение в ЛС боту",
 }
 
@@ -161,7 +169,21 @@ else:
 
 IMAGE_URL = "https://pbt.storage.yandexcloud.net/cp_upload/3226d6315635f4e60bebd98a6421ea7a_full.jpeg"
 OPERATOR_PERSONAL_USERNAME = os.getenv("OPERATOR_PERSONAL_USERNAME", "miroslavskayaboks").strip().lstrip("@")
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/kosmetologmiros").strip() or "https://t.me/kosmetologmiros"
+
+PRODAMUS_URL = (os.getenv("PRODAMUS_URL") or "").strip()
+PRODAMUS_SECRET = (os.getenv("PRODAMUS_SECRET") or "").strip()
+PRODAMUS_SYS = (os.getenv("PRODAMUS_SYS") or "").strip()
+
+BOOKING_AMOUNT = 500
+BOOKING_PRODUCT_NAME = "Предоплата онлайн-разбора домашнего ухода"
+
+MSK_TZ = timezone(timedelta(hours=3))
+ABANDONED_DELAY_HOURS = 2.5
+UNPAID_1_DELAY_HOURS = 2.5
+UNPAID_2_DELAY_HOURS = 22.0
+ADMIN_24H_DELAY_HOURS = 24.0
+
+_CACHED_BOT_USERNAME: Optional[str] = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VOICE_DIR = os.path.join(BASE_DIR, "voice_messages")
@@ -237,59 +259,130 @@ class Form(StatesGroup):
     waiting_for_payment_ready = State()
 
 
-# ================== КВАЛИФИКАЦИЯ НА СТАРТОВЫЙ РАЗБОР (1 500 ₽) ==================
-PAYMENT_READY_TEXT = (
-    "Анкета — это первый ориентир. Чтобы не собирать уход наугад и не тратить бюджет на средства, "
-    "которые не сработают или дадут реакцию, дальше мы идём в Стартовый разбор (1 500 ₽).\n\n"
-    "На нём я смотрю вашу кожу по фото при дневном свете, разбираю составы всех средств, которые "
-    "уже стоят на полке (что оставить, что убрать, а что конфликтует), и раскладываю по полочкам "
-    "план действий именно под ваши задачи и бюджет.\n\n"
-    "💡 Если после разбора вы решите заказать индивидуальный бокс ухода, эти 1 500 ₽ полностью "
-    "вычтутся из его стоимости. Если захотите покупать средства сами — можно будет добрать готовую схему (+1 000 ₽).\n\n"
-    "Готовы перейти к стартовому разбору?"
+# ================== БРОНЬ 500 ₽ (PRODAMUS + АВТОНАПОМИНАНИЯ) ==================
+BOOKING_SCREEN_TEXT = (
+    "Анкета принята! Это первый ориентир — теперь важно не гадать наугад, "
+    "а посмотреть на кожу и вашу ситуацию целиком.\n\n"
+    "Следующий шаг — Стартовый разбор (1 500 ₽). Что в него входит:\n"
+    "• разбор вашей кожи по фото при дневном свете и с учётом ответов из анкеты;\n"
+    "• проверка ваших текущих средств (если они есть): что оставить, что убрать на паузу и что конфликтует;\n"
+    "• понятный план ухода — на базе вашей полки или с нуля — именно под ваши задачи и бюджет.\n\n"
+    "Чтобы закрепить место, можно сразу внести бронь — 500 ₽. Это не доплата: "
+    "сумма входит в стоимость (оставшиеся 1 000 ₽ вы оплатите перед самим разбором).\n\n"
+    "После оплаты подтверждение и кнопка для перехода в диалог со мной придут сюда автоматически "
+    "(обычно в течение пары минут)."
 )
 
-PAYMENT_DETAILS_TEXT = (
-    "📌 <b>Что входит в «Стартовый разбор» (1 500 ₽):</b>\n"
-    "• Оценка состояния кожи по фото при дневном свете;\n"
-    "• Разбор составов всех ваших средств на полке: что оставить, что убрать, а что конфликтует;\n"
-    "• Пошаговый план действий под ваши задачи и бюджет.\n\n"
-    "💡 При заказе индивидуального бокса 1 500 ₽ полностью вычтутся из его стоимости. "
-    "Если решите покупать средства сами — можно будет добрать готовую схему (+1 000 ₽).\n\n"
-    "Готовы перейти к стартовому разбору?"
+PUSH_ABANDONED_TEXT = (
+    "Вы начали заполнять анкету, но немного не успели закончить 🙂 "
+    "Ваши ответы сохранились — чтобы я смогла посмотреть вашу кожу и задачу, "
+    "осталось буквально пару вопросов. Продолжим?"
 )
 
-PAID_DECLINE_TEXT = (
-    "Спасибо за честность 🤍\n\n"
-    "Личная консультация и подробный разбор ваших средств проходят в формате "
-    "«Стартового разбора» (1 500 ₽).\n\n"
-    "А пока можете заглянуть в мой Telegram-канал — там я регулярно разбираю составы, "
-    "частые ошибки в уходе и показываю реальные кейсы.\n\n"
-    "Если решите пойти на разбор позже — просто нажмите кнопку ниже 👇"
+PUSH_UNPAID_1_TEXT = (
+    "Вы заполнили анкету, но место на Стартовый разбор пока не закрепили. "
+    "Если отвлеклись или что-то зависло с оплатой — ссылка на бронь (500 ₽) ниже, "
+    "она входит в общую стоимость разбора (1 500 ₽). А если появился вопрос — просто нажмите кнопку, я отвечу лично."
+)
+
+PUSH_UNPAID_2_TEXT = (
+    "Оставляю последнее напоминание по вашей анкете — дальше беспокоить не буду 🙂 "
+    "Если вас что-то смущает перед разбором (например, подойдёт ли он именно под вашу кожу, "
+    "как всё проходит или какие будут шаги дальше) — напишите, я спокойно отвечу в личные сообщения. "
+    "Ссылка на бронь 500 ₽ и анкета сохранятся в этом чате, вернуться можно в любой момент."
+)
+
+QUESTION_REPLY_TEXT = (
+    "Хорошо! Нажмите кнопку ниже, чтобы открыть диалог и отправить ваш вопрос "
+    "вместе с номером заявки — отвечу лично (обычно в течение дня):"
 )
 
 
-def get_payment_ready_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, готова", callback_data="pay_ready:yes")],
-        [InlineKeyboardButton(text="Нет, не готова", callback_data="pay_ready:no")],
-        [InlineKeyboardButton(text="Хочу сначала уточнить детали", callback_data="pay_ready:details")],
-    ])
+def now_msk() -> datetime:
+    return datetime.now(MSK_TZ)
 
 
-def get_payment_details_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Да, готова (1 500 ₽)", callback_data="pay_ready:yes")],
-        [InlineKeyboardButton(text="💬 Уточнить свой вопрос в ЛС", callback_data="pay_ready:question")],
-        [InlineKeyboardButton(text="Нет, пока не готова", callback_data="pay_ready:no")],
-    ])
+def clamp_to_quiet_hours_msk(dt: datetime) -> datetime:
+    """Переносит время пуша в разрешённое окно 11:00–20:00 МСК."""
+    dt_msk = dt.astimezone(MSK_TZ) if dt.tzinfo else dt.replace(tzinfo=MSK_TZ)
+    if dt_msk.hour < 11:
+        return dt_msk.replace(hour=11, minute=0, second=0, microsecond=0)
+    if dt_msk.hour >= 20:
+        next_day = dt_msk + timedelta(days=1)
+        return next_day.replace(hour=11, minute=0, second=0, microsecond=0)
+    return dt_msk.replace(microsecond=0)
 
 
-def get_payment_decline_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Хочу на стартовый разбор (1 500 ₽)", callback_data="reconsider_paid_review")],
-        [InlineKeyboardButton(text="📢 Перейти в Telegram-канал", url=CHANNEL_URL)],
-    ])
+async def get_bot_username() -> str:
+    global _CACHED_BOT_USERNAME
+    if _CACHED_BOT_USERNAME:
+        return _CACHED_BOT_USERNAME
+    try:
+        me = await bot.get_me()
+        if me and me.username:
+            _CACHED_BOT_USERNAME = me.username
+            return _CACHED_BOT_USERNAME
+    except Exception as e:
+        logger.warning(f"Не удалось получить username бота: {e}")
+    return os.getenv("BOT_USERNAME", "MariaCosmetologistBot").strip().lstrip("@")
+
+
+async def generate_prodamus_booking_link(app_id: int, user_id: int) -> Optional[str]:
+    """Генерирует подписанную платёжную ссылку Prodamus на бронь 500 ₽ (как в cosmetic_bot)."""
+    if not PRODAMUS_URL or not PRODAMUS_SECRET or not PRODAMUS_SYS:
+        logger.error("❌ Prodamus не настроен (PRODAMUS_URL / PRODAMUS_SECRET / PRODAMUS_SYS пустые).")
+        return None
+
+    order_id = f"anketa-{app_id}-{user_id}-{int(now_msk().timestamp())}"
+    bot_username = await get_bot_username()
+    success_url = f"https://t.me/{bot_username}?start=pay_wait_{app_id}"
+    return_url = f"https://t.me/{bot_username}"
+
+    data = {
+        "do": "pay",
+        "sys": PRODAMUS_SYS,
+        "order_id": order_id,
+        "customer_extra": f"Заявка №{app_id} (TG ID: {user_id})",
+        "urlSuccess": success_url,
+        "urlReturn": return_url,
+        "products": [
+            {
+                "name": BOOKING_PRODUCT_NAME,
+                "price": str(BOOKING_AMOUNT),
+                "quantity": "1",
+            }
+        ],
+    }
+
+    signature = HmacHelper.create(data, PRODAMUS_SECRET)
+    data["signature"] = signature
+    flat_params = flatten_form(data)
+    url = f"{PRODAMUS_URL}?{urllib.parse.urlencode(flat_params)}"
+    logger.info(f"💳 Prodamus booking link generated: order_id={order_id!r}, app_id={app_id}, user={user_id}")
+    return url
+
+
+async def build_booking_keyboard(
+    app_id: int,
+    user_id: int,
+    question_first: bool = False,
+) -> InlineKeyboardMarkup:
+    """Строит клавиатуру ровно из 2 кнопок (оплата брони 500 ₽ + вопрос перед оплатой)."""
+    pay_url = await generate_prodamus_booking_link(app_id, user_id)
+    question_btn = InlineKeyboardButton(
+        text="💬 Есть вопрос перед оплатой",
+        callback_data=f"booking_question:{app_id}"
+    )
+    rows = []
+    if pay_url:
+        pay_btn = InlineKeyboardButton(text="💳 Внести бронь — 500 ₽", url=pay_url)
+        if question_first:
+            rows = [[question_btn], [pay_btn]]
+        else:
+            rows = [[pay_btn], [question_btn]]
+    else:
+        rows = [[question_btn]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ================== КОНФИГУРАЦИЯ ВСЕХ 19 ВОПРОСОВ АНКЕТЫ ==================
@@ -512,7 +605,7 @@ SURVEY_STEPS: Dict[str, Dict[str, Any]] = {
     },
     "q19": {
         "step_header": "ШАГ 5: Контакты",
-        "text": "19. Удобный контакт для связи (номер телефона для WhatsApp / Telegram или ваш @miroslavskayaboks)",
+        "text": "19. Удобный контакт для связи (номер телефона для WhatsApp / Telegram или ваш @username)",
         "type": "contact",
     },
 }
@@ -713,6 +806,41 @@ def build_readable_survey_blocks(
     return "\n".join(lines)
 
 
+def build_status_pm_url(
+    operator_username: str,
+    app_id: int,
+    status_phrase: str,
+    result_text: str,
+) -> str:
+    """
+    Формирует ссылку t.me/<operator>?text=... по шаблонам ТЗ с безопасным URL-кодированием
+    и обрезкой {result_text} при превышении лимита длины URL в Telegram.
+    """
+    clean_op = (operator_username or "miroslavskayaboks").strip().lstrip("@")
+    base_url = f"https://t.me/{clean_op}?text="
+    clean_reply = re.sub(r"\s+", " ", (result_text or "")).strip()
+    prefix = f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id} — {status_phrase}). Хочу такой результат: "
+
+    if not clean_reply:
+        return base_url + urllib.parse.quote(f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id} — {status_phrase}).")
+
+    full_url = base_url + urllib.parse.quote(prefix + clean_reply)
+    if len(full_url) <= MAX_TELEGRAM_URL_LEN:
+        return full_url
+
+    max_chars = len(clean_reply)
+    while max_chars >= 20:
+        max_chars = min(max_chars - 25, 380) if max_chars > 380 else max_chars - 25
+        if max_chars < 20:
+            break
+        trimmed = clean_reply[:max_chars].rstrip() + "..."
+        candidate = base_url + urllib.parse.quote(prefix + trimmed)
+        if len(candidate) <= MAX_TELEGRAM_URL_LEN:
+            return candidate
+
+    return base_url + urllib.parse.quote(f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id} — {status_phrase}).")
+
+
 def build_final_button_url(
     operator_username: str,
     app_id: int,
@@ -798,6 +926,43 @@ async def ensure_operator_topic(user_id: int, user_name: str, username: Optional
         return None
 
 
+async def notify_admin_alert(
+    text_html: str,
+    user_id: Optional[int] = None,
+    user_name: str = "Клиент",
+    username: Optional[str] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    """Отправляет статусное уведомление в админ-чат (операторам в ЛС и в форум-топик при его наличии)."""
+    for oid in get_target_operators():
+        try:
+            sent_msg = await bot.send_message(
+                chat_id=oid,
+                text=text_html,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            if user_id:
+                db.save_message_routing(sent_msg.message_id, oid, user_id)
+        except Exception as e:
+            logger.error(f"Не удалось отправить админ-уведомление оператору {oid}: {e}")
+
+    op_chat_id = get_operator_chat_id()
+    if op_chat_id and user_id:
+        try:
+            thread_id = await ensure_operator_topic(user_id, user_name, username)
+            if thread_id:
+                await bot.send_message(
+                    chat_id=op_chat_id,
+                    message_thread_id=thread_id,
+                    text=text_html,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+        except Exception as e:
+            logger.error(f"Ошибка отправки админ-уведомления в топик (user={user_id}): {e}")
+
+
 async def forward_full_survey_to_specialist(
     app_id: int,
     user_id: int,
@@ -810,26 +975,21 @@ async def forward_full_survey_to_specialist(
     used_fallback: bool = False,
 ):
     """
-    Отправляет полную анкету специалисту в личку и рабочий канал/топик.
-    При срабатывании технической страховки (used_fallback=True) добавляет пометку об этом.
+    Отправляет полную анкету в админ-чат (личка операторов и топик группы).
     """
-    header_lines = []
+    header_lines = [f"🆕 <b>Новая анкета (до экрана оплаты) — Заявка №{app_id}</b>\n"]
     if has_contra and contra_flag:
         header_lines.append(f"🚨 <b>{html.escape(contra_flag)}</b>\n")
 
-    if used_fallback:
-        header_lines.append(
-            "📎 <i>Автопересылка полной анкеты (анкета превысила лимит ссылки кнопки, "
-            "клиентке выдана короткая кнопка с номером заявки).</i>\n"
-        )
-
     user_link = f"<a href='tg://user?id={user_id}'>{html.escape(user_name)}</a>"
     header_lines.append(
-        f"📋 <b>НОВАЯ ЗАЯВКА №{app_id}</b> | {user_link} (<code>ID: {user_id}</code>)\n"
+        f"👤 {user_link} (<code>ID: {user_id}</code>)\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
     )
 
-    body = "".join(header_lines) + html.escape(full_survey_text) + f"\n\n━━━━━━━━━━━━━━━━━━━━━\n{html.escape(analysis_text)}"
+    body = "".join(header_lines) + html.escape(full_survey_text)
+    if analysis_text:
+        body += f"\n\n━━━━━━━━━━━━━━━━━━━━━\n{html.escape(analysis_text)}"
     parts = split_message_text(body, 4000)
     kb = get_client_card_keyboard(user_id, username=username)
 
@@ -882,6 +1042,31 @@ async def cmd_start(message: types.Message, state: FSMContext):
     username = message.from_user.username
     db.upsert_user_basic(user_id, username=username)
 
+    text_parts = (message.text or "").split(maxsplit=1)
+    start_arg = text_parts[1].strip() if len(text_parts) > 1 else ""
+
+    if start_arg.startswith("pay_wait_"):
+        raw_app_id = start_arg[len("pay_wait_"):].strip()
+        app_id = int(raw_app_id) if raw_app_id.isdigit() else (db.get_user(user_id) or {}).get("application_id")
+        app_row = db.get_application(app_id) if app_id else None
+        if app_row and app_row.get("payment_status") == "PAID_CONFIRMED":
+            result_text = app_row.get("voice_reply") or ""
+            pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+            await message.answer(
+                f"Оплата получена, спасибо! Ваша заявка №{app_id} подтверждена. "
+                "Нажмите кнопку ниже, чтобы перейти в диалог — я напишу вам для запроса фото и времени разбора:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+                ])
+            )
+        else:
+            await message.answer(
+                f"⏳ Вижу ваш возврат со страницы оплаты (Заявка №{app_id or '—'}).\n\n"
+                "Ожидаем автоматическое подтверждение от платёжной системы (обычно в течение 1–2 минут) — "
+                "подтверждение и кнопка для перехода в диалог придут сюда автоматически."
+            )
+        return
+
     if db.is_survey_completed(user_id):
         log_funnel(user_id, username, "start", "повторный вход (анкета уже заполнена)")
         await message.answer(
@@ -919,14 +1104,44 @@ async def send_start_greeting(message: types.Message, state: FSMContext):
         await message.answer(caption, reply_markup=kb)
 
 
+async def persist_survey_draft_and_schedule_push(user_id: int, state: FSMContext, waiting_voice_reply: bool = False):
+    """Сохраняет черновик анкеты в SQLite и ставит/обновляет таймер пуша о брошенной анкете (~2.5 ч)."""
+    existing_draft = db.get_survey_draft(user_id) or {}
+    data = await state.get_data()
+    already_sent = bool(data.get("abandoned_push_sent") or existing_draft.get("abandoned_push_sent"))
+    draft = {
+        "current_q": data.get("current_q", "q1"),
+        "history_stack": data.get("history_stack", []),
+        "selected_indices": data.get("selected_indices", {}),
+        "answers": data.get("answers", {}),
+        "voice_tag": data.get("voice_tag"),
+        "medical_note": data.get("medical_note"),
+        "allergy_note": data.get("allergy_note"),
+        "user_name": data.get("user_name"),
+        "client_age": data.get("client_age"),
+        "client_city": data.get("client_city"),
+        "client_contact": data.get("client_contact"),
+        "waiting_voice_reply": waiting_voice_reply,
+        "application_id": data.get("application_id"),
+        "abandoned_push_sent": already_sent,
+    }
+    db.save_survey_draft(user_id, draft)
+    if not already_sent:
+        run_at = clamp_to_quiet_hours_msk(now_msk() + timedelta(hours=ABANDONED_DELAY_HOURS))
+        db.schedule_push(user_id, None, "abandoned_survey", run_at.isoformat(), replace_pending=True)
+
+
 @dp.callback_query(F.data.in_(["start_survey", "restart_survey"]))
 async def process_start_survey(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
     log_funnel(
-        callback.from_user.id,
+        user_id,
         callback.from_user.username,
         "survey_start",
         f"кнопка={callback.data}"
     )
+    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+    db.clear_survey_draft(user_id)
     await state.clear()
     await state.update_data(
         current_q="q1",
@@ -934,6 +1149,7 @@ async def process_start_survey(callback: types.CallbackQuery, state: FSMContext)
         selected_indices={},
         answers={},
     )
+    await persist_survey_draft_and_schedule_push(user_id, state, waiting_voice_reply=False)
     try:
         await callback.message.delete()
     except Exception:
@@ -944,12 +1160,15 @@ async def process_start_survey(callback: types.CallbackQuery, state: FSMContext)
 
 @dp.message(StateFilter(Form.waiting_for_start), F.text.in_(["▶️ СТАРТ", "СТАРТ", "Старт"]))
 async def process_start_text(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id
     log_funnel(
-        message.from_user.id,
+        user_id,
         message.from_user.username,
         "survey_start",
         f"текст={message.text}"
     )
+    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+    db.clear_survey_draft(user_id)
     await state.clear()
     await state.update_data(
         current_q="q1",
@@ -957,7 +1176,51 @@ async def process_start_text(message: types.Message, state: FSMContext):
         selected_indices={},
         answers={},
     )
+    await persist_survey_draft_and_schedule_push(user_id, state, waiting_voice_reply=False)
     await render_current_question(message, state)
+
+
+@dp.callback_query(F.data == "resume_survey")
+async def handle_resume_survey(callback: types.CallbackQuery, state: FSMContext):
+    """Восстанавливает незавершённую анкету из БД по кнопке «Продолжить анкету»."""
+    user_id = callback.from_user.id
+    log_funnel(user_id, callback.from_user.username, "survey_resumed")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    draft = db.get_survey_draft(user_id)
+    if not draft:
+        await callback.answer()
+        await send_start_greeting(callback.message, state)
+        return
+
+    await state.clear()
+    await state.update_data(
+        current_q=draft.get("current_q", "q1"),
+        history_stack=draft.get("history_stack", []),
+        selected_indices=draft.get("selected_indices", {}),
+        answers=draft.get("answers", {}),
+        voice_tag=draft.get("voice_tag"),
+        medical_note=draft.get("medical_note"),
+        allergy_note=draft.get("allergy_note"),
+        user_name=draft.get("user_name"),
+        client_age=draft.get("client_age"),
+        client_city=draft.get("client_city"),
+        client_contact=draft.get("client_contact"),
+        application_id=draft.get("application_id"),
+    )
+    await callback.answer()
+
+    if draft.get("waiting_voice_reply"):
+        await state.set_state(Form.waiting_for_voice_reply)
+        await callback.message.answer(
+            "Напомню последний шаг: ответьте на вопрос из голосового сообщения выше (можно текстом или голосовым) 👇"
+        )
+        return
+
+    await render_current_question(callback.message, state)
 
 
 # ================== ОТРИСОВКА ТЕКУЩЕГО ВОПРОСА (1–19) ==================
@@ -1019,7 +1282,7 @@ async def render_current_question(message: types.Message, state: FSMContext):
             one_time_keyboard=True
         )
         await message.answer(
-            f"{text}\n\n<i>Нажмите кнопку «📱 Поделиться контактом» ниже или напишите номер телефона / @miroslavskayaboks вручную:</i>",
+            f"{text}\n\n<i>Нажмите кнопку «📱 Поделиться контактом» ниже или напишите номер телефона / @username вручную:</i>",
             parse_mode="HTML",
             reply_markup=reply_kb
         )
@@ -1075,6 +1338,7 @@ async def advance_to_next(message: types.Message, state: FSMContext, next_q: Opt
         return
 
     await state.update_data(current_q=next_q, history_stack=history_stack)
+    await persist_survey_draft_and_schedule_push(message.chat.id, state, waiting_voice_reply=False)
     await render_current_question(message, state)
 
 
@@ -1091,6 +1355,7 @@ async def handle_nav_back_callback(callback: types.CallbackQuery, state: FSMCont
     prev_q = history_stack.pop()
     log_funnel(callback.from_user.id, callback.from_user.username, "back", f"{current_q} -> {prev_q}")
     await state.update_data(current_q=prev_q, history_stack=history_stack)
+    await persist_survey_draft_and_schedule_push(callback.from_user.id, state, waiting_voice_reply=False)
     try:
         await callback.message.delete()
     except Exception:
@@ -1241,6 +1506,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
             prev_q = history_stack.pop()
             log_funnel(message.from_user.id, message.from_user.username, "back", f"{q_id} -> {prev_q}")
             await state.update_data(current_q=prev_q, history_stack=history_stack)
+            await persist_survey_draft_and_schedule_push(message.from_user.id, state, waiting_voice_reply=False)
             rm_msg = await message.answer("Возвращаемся к предыдущему вопросу...", reply_markup=ReplyKeyboardRemove())
             try:
                 await rm_msg.delete()
@@ -1258,7 +1524,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
             log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q19: прислано ГС/медиа вместо контакта")
             await message.answer(
                 "🎙 Голосовые сообщения здесь не принимаются — пожалуйста, напишите ваш контакт текстом "
-                "(номер телефона или @miroslavskayaboks) либо нажмите кнопку «📱 Поделиться контактом» 👇"
+                "(номер телефона или @username) либо нажмите кнопку «📱 Поделиться контактом» 👇"
             )
             return
         if message.contact and message.contact.phone_number:
@@ -1271,7 +1537,7 @@ async def handle_text_or_contact_answer(message: types.Message, state: FSMContex
         else:
             log_funnel(message.from_user.id, message.from_user.username, "validation_fail", "q19: некорректный формат контакта")
             await message.answer(
-                "Пожалуйста, нажмите кнопку «📱 Поделиться контактом» или напишите номер телефона / @miroslavskayaboks:"
+                "Пожалуйста, нажмите кнопку «📱 Поделиться контактом» или напишите номер телефона / @username:"
             )
             return
 
@@ -1464,6 +1730,7 @@ async def complete_survey_and_send_voice(message: types.Message, state: FSMConte
         answers=answers,
         analysis_text=analysis_text,
     )
+    await persist_survey_draft_and_schedule_push(user_id, state, waiting_voice_reply=True)
 
 
 # ================== ФИНАЛ ВОРОНКИ: ОТВЕТ КЛИЕНТА НА ГОЛОСОВОЕ ==================
@@ -1531,97 +1798,25 @@ def _load_lead_context(
     }
 
 
-async def finalize_paid_lead_to_specialist(
-    target_message: types.Message,
-    state: FSMContext,
-    user: types.User,
-    payment_status_label: str,
-):
-    """Сохраняет статус готовности к оплате, выдает кнопку в ЛС и пересылает анкету специалисту."""
-    data = await state.get_data()
-    ctx = _load_lead_context(user.id, user.username, user.first_name, data)
+async def schedule_unpaid_booking_pushes(user_id: int, app_id: int):
+    """Планирует до 2 пушей клиентке о брошенной броне и 1 админ-алерт через 24 ч."""
+    base_now = now_msk()
+    if db.count_sent_pushes(user_id, app_id, ["unpaid_1", "unpaid_2"]) < 2:
+        t1 = clamp_to_quiet_hours_msk(base_now + timedelta(hours=UNPAID_1_DELAY_HOURS))
+        t2 = clamp_to_quiet_hours_msk(base_now + timedelta(hours=UNPAID_2_DELAY_HOURS))
+        if t2 <= t1:
+            t2 = clamp_to_quiet_hours_msk(t1 + timedelta(hours=20))
+        db.schedule_push(user_id, app_id, "unpaid_1", t1.isoformat(), replace_pending=True)
+        db.schedule_push(user_id, app_id, "unpaid_2", t2.isoformat(), replace_pending=True)
 
-    app_id = ctx["app_id"]
-    user_id = ctx["user_id"]
-    reply_text = ctx["voice_reply"]
+    t_admin = clamp_to_quiet_hours_msk(base_now + timedelta(hours=ADMIN_24H_DELAY_HOURS))
+    db.schedule_push(user_id, app_id, "admin_24h", t_admin.isoformat(), replace_pending=True)
 
-    db.update_application_payment_status(app_id, user_id, payment_status_label)
-    await state.clear()
 
-    full_survey_text = build_readable_survey_blocks(
-        app_id=app_id,
-        user_id=user_id,
-        username=ctx["username"],
-        answers=ctx["answers"],
-        has_contra=ctx["has_contra"],
-        contra_flag=ctx["contra_flag"],
-        contra_list=ctx["contra_list"],
-        voice_reply=reply_text,
-        payment_status=payment_status_label,
-    )
-
-    button_url, used_fallback = build_final_button_url(
-        operator_username=OPERATOR_PERSONAL_USERNAME,
-        app_id=app_id,
-        full_survey_text=full_survey_text,
-        voice_reply=reply_text,
-        payment_status=payment_status_label,
-    )
-
-    final_text = (
-        "Готово! Остался один шаг, чтобы мы могли продолжить🤍\n"
-        "Жми кнопку ниже — откроется наш чат, а твоя анкета и ответы уже будут вставлены в сообщение. "
-        "Просто нажми «Отправить» 👇"
-    )
-    final_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="ОТПРАВИТЬ АНКЕТУ", url=button_url)]
-    ])
-
-    try:
-        await target_message.answer(final_text, reply_markup=final_kb)
-        log_funnel(user_id, ctx["username"], "pm_button_sent", f"Заявка №{app_id}, статус={payment_status_label}, fallback={used_fallback}")
-    except TelegramBadRequest as e:
-        logger.warning(f"TelegramBadRequest при отправке финальной кнопки ({e}), переключаемся на короткую ссылку")
-        used_fallback = True
-        clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
-        short_msg = (
-            f"Здравствуйте! Заполнила анкету в боте (Заявка №{app_id} — {payment_status_label}). "
-            f"Хочу такой результат: {reply_text[:180]}"
-        )
-        safe_url = f"https://t.me/{clean_op}?text=" + urllib.parse.quote(short_msg)
-        await target_message.answer(
-            final_text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="ОТПРАВИТЬ АНКЕТУ", url=safe_url)]
-            ])
-        )
-        log_funnel(user_id, ctx["username"], "pm_button_sent", f"Заявка №{app_id}, статус={payment_status_label}, fallback=True(TelegramBadRequest)")
-
-    try:
-        await forward_full_survey_to_specialist(
-            app_id=app_id,
-            user_id=user_id,
-            user_name=ctx["user_name"],
-            username=ctx["username"],
-            full_survey_text=full_survey_text,
-            analysis_text=ctx["analysis_text"],
-            has_contra=ctx["has_contra"],
-            contra_flag=ctx["contra_flag"],
-            used_fallback=used_fallback,
-        )
-        log_funnel(user_id, ctx["username"], "specialist_forwarded", f"Заявка №{app_id}, статус={payment_status_label}")
-        if ctx.get("voice_reply_msg_id") and ctx.get("voice_reply_chat_id"):
-            for oid in get_target_operators():
-                try:
-                    await bot.copy_message(
-                        chat_id=oid,
-                        from_chat_id=ctx["voice_reply_chat_id"],
-                        message_id=ctx["voice_reply_msg_id"],
-                    )
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.error(f"Ошибка пересылки заявки №{app_id} специалисту: {e}")
+async def send_booking_final_screen(target_message: types.Message, app_id: int, user_id: int):
+    """Показывает единый финальный экран с бронью 500 ₽ и 2 кнопками."""
+    kb = await build_booking_keyboard(app_id, user_id, question_first=False)
+    await target_message.answer(BOOKING_SCREEN_TEXT, reply_markup=kb)
 
 
 @dp.message(StateFilter(Form.waiting_for_voice_reply))
@@ -1631,7 +1826,6 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
     user_info = db.get_user(user_id) or {}
     app_id = data.get("application_id") or user_info.get("application_id") or user_id
 
-    # Фиксируем текст ответа клиентки
     if message.text:
         reply_text = message.text.strip()
         msg_id_to_copy = None
@@ -1656,8 +1850,11 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         f"Заявка №{app_id}, тип={message.content_type}, len={len(reply_text)}"
     )
 
-    # Сохраняем ответ в БД
+    # Сохраняем ответ на ГС, ставим статус NEW, снимаем черновик и пуш недозаполнения
     db.update_application_voice_reply(app_id, user_id, reply_text)
+    db.update_application_payment_status(app_id, user_id, "NEW")
+    db.clear_survey_draft(user_id)
+    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
     db.save_chat_message(
         client_id=user_id,
         sender_type="client",
@@ -1666,100 +1863,165 @@ async def process_voice_reply(message: types.Message, state: FSMContext):
         media_type=str(message.content_type or "text")
     )
 
-    # Переводим на квалификационный вопрос о готовности к «Стартовому разбору» (1 500 ₽)
-    await state.set_state(Form.waiting_for_payment_ready)
-    await state.update_data(
-        application_id=app_id,
+    # Сразу отправляем полную карточку заявки в админ-чат (статус NEW)
+    ctx = _load_lead_context(user_id, message.from_user.username, message.from_user.first_name, {
+        **data,
+        "application_id": app_id,
+        "voice_reply": reply_text,
+        "voice_reply_msg_id": msg_id_to_copy,
+        "voice_reply_chat_id": chat_id_to_copy,
+    })
+    full_survey_text = build_readable_survey_blocks(
+        app_id=app_id,
+        user_id=user_id,
+        username=ctx["username"],
+        answers=ctx["answers"],
+        has_contra=ctx["has_contra"],
+        contra_flag=ctx["contra_flag"],
+        contra_list=ctx["contra_list"],
         voice_reply=reply_text,
-        voice_reply_msg_id=msg_id_to_copy,
-        voice_reply_chat_id=chat_id_to_copy,
+        payment_status="🆕 NEW (ожидает бронь 500 ₽)",
     )
+    try:
+        await forward_full_survey_to_specialist(
+            app_id=app_id,
+            user_id=user_id,
+            user_name=ctx["user_name"],
+            username=ctx["username"],
+            full_survey_text=full_survey_text,
+            analysis_text=ctx["analysis_text"],
+            has_contra=ctx["has_contra"],
+            contra_flag=ctx["contra_flag"],
+            used_fallback=False,
+        )
+        log_funnel(user_id, ctx["username"], "specialist_forwarded", f"Заявка №{app_id}, статус=NEW")
+        if msg_id_to_copy and chat_id_to_copy:
+            for oid in get_target_operators():
+                try:
+                    await bot.copy_message(chat_id=oid, from_chat_id=chat_id_to_copy, message_id=msg_id_to_copy)
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.error(f"Ошибка пересылки заявки №{app_id} в админ-чат: {e}")
 
-    await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
+    # Планируем пуши о броне (500 ₽) и админ-алерт 24 ч
+    await schedule_unpaid_booking_pushes(user_id, app_id)
+
+    # Показываем единый финальный экран с 2 кнопками
+    await state.set_state(Form.waiting_for_payment_ready)
+    await state.update_data(application_id=app_id, voice_reply=reply_text)
+    await send_booking_final_screen(message, app_id, user_id)
     log_funnel(user_id, message.from_user.username, "pay_screen", f"Заявка №{app_id}")
 
 
-@dp.callback_query(F.data.startswith("pay_ready:"))
-async def handle_payment_ready_callback(callback: types.CallbackQuery, state: FSMContext):
-    action = callback.data.split(":", 1)[1]
-    user = callback.from_user
+async def _process_question_before_payment(
+    target_message: types.Message,
+    state: FSMContext,
+    tg_user: types.User,
+    app_id: Optional[int],
+):
+    """Сценарий А: клиентка нажала «💬 Есть вопрос перед оплатой»."""
+    user_id = tg_user.id
+    user_info = db.get_user(user_id) or {}
+    if not app_id:
+        app_id = user_info.get("application_id") or user_id
 
-    try:
-        await callback.message.delete()
-    except Exception:
-        try:
-            await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+    app_row = db.get_application(app_id) if app_id else None
+    current_status = (app_row.get("payment_status") if app_row else None) or user_info.get("payment_status") or ""
+    result_text = (app_row.get("voice_reply") if app_row else None) or user_info.get("voice_reply") or ""
+    user_name = (app_row.get("user_name") if app_row else None) or user_info.get("user_name") or tg_user.first_name or "Клиент"
+    username = tg_user.username or (app_row.get("username") if app_row else None) or user_info.get("username")
 
-    if action == "yes":
-        log_funnel(user.id, user.username, "pay_yes", "готова оплатить 1 500 ₽")
-        await callback.answer()
-        await finalize_paid_lead_to_specialist(callback.message, state, user, "Да, готова")
-        return
-
-    if action == "question":
-        log_funnel(user.id, user.username, "pay_question", "переход в ЛС для уточнения вопроса")
-        await callback.answer()
-        await finalize_paid_lead_to_specialist(callback.message, state, user, "Хочу сначала уточнить детали")
-        return
-
-    if action == "details":
-        log_funnel(user.id, user.username, "pay_details", "открыла карточку деталей 1 500 ₽")
-        await state.set_state(Form.waiting_for_payment_ready)
-        await callback.answer()
-        await callback.message.answer(
-            PAYMENT_DETAILS_TEXT,
-            parse_mode="HTML",
-            reply_markup=get_payment_details_keyboard(),
+    if current_status == "PAID_CONFIRMED":
+        pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+        await target_message.answer(
+            f"Ваша бронь по заявке №{app_id} уже оплачена и подтверждена! Нажмите кнопку ниже, чтобы перейти в диалог:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+            ])
         )
         return
 
-    if action == "no":
-        data = await state.get_data()
-        user_info = db.get_user(user.id) or {}
-        app_id = data.get("application_id") or user_info.get("application_id")
-        log_funnel(user.id, user.username, "pay_no", f"Заявка №{app_id} — отказ от 1 500 ₽")
-        db.update_application_payment_status(app_id, user.id, "Нет, не готова")
-        await state.clear()
-        await callback.answer()
-        await callback.message.answer(PAID_DECLINE_TEXT, reply_markup=get_payment_decline_keyboard())
-        return
+    already_question = (current_status == "QUESTION")
+    db.update_application_payment_status(app_id, user_id, "QUESTION")
+    db.cancel_pushes(user_id=user_id, application_id=app_id)
+    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+    db.clear_survey_draft(user_id)
+    await state.clear()
 
-    await callback.answer()
+    log_funnel(user_id, username, "pay_question", f"Заявка №{app_id}")
 
+    if not already_question:
+        u_tag = f"@{html.escape(username)}" if username else f"id:{user_id}"
+        await notify_admin_alert(
+            text_html=f"❓ <b>Есть вопрос перед оплатой — Заявка №{app_id}</b> ({u_tag})",
+            user_id=user_id,
+            user_name=user_name,
+            username=username,
+            reply_markup=get_client_card_keyboard(user_id, username=username),
+        )
 
-@dp.callback_query(F.data == "reconsider_paid_review")
-async def handle_reconsider_paid_review(callback: types.CallbackQuery, state: FSMContext):
-    user_info = db.get_user(callback.from_user.id) or {}
-    log_funnel(
-        callback.from_user.id,
-        callback.from_user.username,
-        "pay_reconsider",
-        f"Заявка №{user_info.get('application_id')}"
+    pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "есть вопрос перед оплатой", result_text)
+    await target_message.answer(
+        QUESTION_REPLY_TEXT,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✉️ Задать вопрос в личке", url=pm_url)]
+        ])
     )
-    await state.set_state(Form.waiting_for_payment_ready)
-    await state.update_data(application_id=user_info.get("application_id"))
+    log_funnel(user_id, username, "pm_button_sent", f"Заявка №{app_id}, сценарий=QUESTION")
+
+
+@dp.callback_query(F.data.startswith("booking_question:"))
+async def handle_booking_question_callback(callback: types.CallbackQuery, state: FSMContext):
+    raw_id = callback.data.split(":", 1)[1]
+    app_id = int(raw_id) if raw_id.isdigit() else None
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
     await callback.answer()
-    await callback.message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
-    log_funnel(callback.from_user.id, callback.from_user.username, "pay_screen", "повторный показ после отказа")
+    await _process_question_before_payment(callback.message, state, callback.from_user, app_id)
+
+
+@dp.callback_query(F.data.startswith("pay_ready:"))
+@dp.callback_query(F.data == "reconsider_paid_review")
+async def handle_legacy_payment_callbacks(callback: types.CallbackQuery, state: FSMContext):
+    """Обратная совместимость для старых кнопок в истории переписки."""
+    data_str = callback.data or ""
+    user = callback.from_user
+    user_info = db.get_user(user.id) or {}
+    app_id = user_info.get("application_id") or user.id
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.answer()
+
+    if data_str == "pay_ready:question":
+        await _process_question_before_payment(callback.message, state, user, app_id)
+        return
+
+    await state.set_state(Form.waiting_for_payment_ready)
+    await state.update_data(application_id=app_id)
+    await send_booking_final_screen(callback.message, app_id, user.id)
 
 
 @dp.message(StateFilter(Form.waiting_for_payment_ready))
-async def process_payment_ready_text(message: types.Message):
+async def process_payment_ready_text(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id
+    user_info = db.get_user(user_id) or {}
+    data = await state.get_data()
+    app_id = data.get("application_id") or user_info.get("application_id") or user_id
     log_funnel(
-        message.from_user.id,
+        user_id,
         message.from_user.username,
         "pay_text_instead_of_btn",
         (message.text or f"[{message.content_type}]")[:100]
     )
+    kb = await build_booking_keyboard(app_id, user_id)
     await message.answer(
-        f"Пожалуйста, выберите один из вариантов кнопкой ниже 👇\n\n{PAYMENT_READY_TEXT}",
-        reply_markup=get_payment_ready_keyboard(),
+        f"Пожалуйста, используйте кнопки ниже для внесения брони или вопроса 👇\n\n{BOOKING_SCREEN_TEXT}",
+        reply_markup=kb,
     )
 
 
@@ -1790,7 +2052,7 @@ async def cmd_export_csv(message: types.Message):
         "Текущий уход (п.13)",
         "Тег голосового",
         "Ответ на голосовое",
-        "Готовность (1 500 ₽)",
+        "Статус брони (500 ₽)",
         "Дата",
         "Полные ответы (JSON)",
     ])
@@ -1847,8 +2109,9 @@ async def cmd_funnel_stats(message: types.Message):
         "show_q12", "show_q13", "show_q13_1", "show_q14", "show_q15",
         "show_q16", "show_q17", "show_q18", "show_q19",
         "survey_done", "voice_sent", "voice_reply",
-        "pay_screen", "pay_yes", "pay_details", "pay_question", "pay_no",
+        "pay_screen", "pay_yes", "pay_question",
         "pm_button_sent",
+        "push_abandoned", "survey_resumed", "push_unpaid_1", "push_unpaid_2", "push_admin_24h",
     ]
 
     lines = [f"📊 <b>ВОРОНКА БОТА «АНКЕТА»</b> (всего зашло: <b>{total_users}</b>)\n"]
@@ -1965,37 +2228,265 @@ async def handle_private_message(message: types.Message, state: FSMContext):
         return
 
     if not db.is_survey_completed(sender_id):
+        draft = db.get_survey_draft(sender_id)
+        if draft:
+            await message.answer(
+                PUSH_ABANDONED_TEXT,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Продолжить анкету", callback_data="resume_survey")]
+                ])
+            )
+            return
         log_funnel(sender_id, message.from_user.username, "private_msg", "без завершённой анкеты")
         await message.answer("Чтобы начать, пожалуйста, нажмите /start для прохождения разбора кожи.")
         return
 
     user_info = db.get_user(sender_id) or {}
-    p_status = user_info.get("payment_status") or ""
+    app_id = user_info.get("application_id") or sender_id
+    app_row = db.get_application(app_id) if app_id else None
+    p_status = (app_row.get("payment_status") if app_row else None) or user_info.get("payment_status") or ""
+    result_text = (app_row.get("voice_reply") if app_row else None) or user_info.get("voice_reply") or ""
 
-    if p_status == "Нет, не готова":
-        log_funnel(sender_id, message.from_user.username, "private_msg", "после отказа на 1 500 ₽ (без ЛС)")
-        await message.answer(PAID_DECLINE_TEXT, reply_markup=get_payment_decline_keyboard())
+    if p_status == "PAID_CONFIRMED":
+        log_funnel(sender_id, message.from_user.username, "private_msg", "повторная выдача кнопки ЛС (PAID_CONFIRMED)")
+        pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+        await message.answer(
+            f"Ваша бронь по заявке №{app_id} подтверждена! Нажмите кнопку ниже, чтобы перейти в диалог:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+            ])
+        )
         return
 
-    if p_status not in ("Да, готова", "Хочу сначала уточнить детали"):
-        log_funnel(sender_id, message.from_user.username, "private_msg", "не пройден фильтр 1 500 ₽ -> повторный показ")
-        await state.set_state(Form.waiting_for_payment_ready)
-        await state.update_data(application_id=user_info.get("application_id"))
-        await message.answer(PAYMENT_READY_TEXT, reply_markup=get_payment_ready_keyboard())
-        log_funnel(sender_id, message.from_user.username, "pay_screen", "восстановлен после сообщения в ЛС")
+    if p_status == "QUESTION":
+        log_funnel(sender_id, message.from_user.username, "private_msg", "повторная выдача кнопки ЛС (QUESTION)")
+        pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "есть вопрос перед оплатой", result_text)
+        await message.answer(
+            QUESTION_REPLY_TEXT,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Задать вопрос в личке", url=pm_url)]
+            ])
+        )
         return
 
-    log_funnel(sender_id, message.from_user.username, "private_msg", f"повторная выдача кнопки ЛС (status={p_status})")
+    if p_status in ("Да, готова", "Хочу сначала уточнить детали"):
+        log_funnel(sender_id, message.from_user.username, "private_msg", f"повторная выдача кнопки ЛС (legacy status={p_status})")
+        clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
+        await message.answer(
+            "Мы общаемся с вами в личных сообщениях 🤍\n\n"
+            "Нажмите кнопку ниже, чтобы перейти в диалог со мной:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="💬 Написать Марии в ЛС", url=f"https://t.me/{clean_op}")]
+            ])
+        )
+        return
 
-    clean_op = (OPERATOR_PERSONAL_USERNAME or "miroslavskayaboks").strip().lstrip("@")
-    kb_to_maria = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💬 Написать Марии в ЛС", url=f"https://t.me/{clean_op}")]
-    ])
-    await message.answer(
-        "Мы общаемся с вами в личных сообщениях 🤍\n\n"
-        "Нажмите кнопку ниже, чтобы перейти в диалог со мной:",
-        reply_markup=kb_to_maria
-    )
+    log_funnel(sender_id, message.from_user.username, "private_msg", "повторный показ экрана брони 500 ₽")
+    await state.set_state(Form.waiting_for_payment_ready)
+    await state.update_data(application_id=app_id)
+    await send_booking_final_screen(message, app_id, sender_id)
+    log_funnel(sender_id, message.from_user.username, "pay_screen", "восстановлен после сообщения в ЛС")
+
+
+# ================== PRODAMUS WEBHOOK И ПЛАНИРОВЩИК ПУШЕЙ ==================
+async def prodamus_webhook(request: web.Request) -> web.Response:
+    """Обрабатывает webhook от Prodamus (формат и проверка подписи аналогично cosmetic_bot)."""
+    try:
+        post_data = dict(await request.post())
+        logger.info(
+            f"📥 Prodamus webhook: order_num={post_data.get('order_num')!r}, "
+            f"order_id={post_data.get('order_id')!r}, "
+            f"payment_status={post_data.get('payment_status')!r}"
+        )
+
+        if not PRODAMUS_SECRET:
+            logger.error("Prodamus webhook: PRODAMUS_SECRET не задан")
+            return web.Response(status=500, text="Prodamus secret not configured")
+
+        received_sign = (
+            post_data.pop("signature", None)
+            or post_data.pop("sign", None)
+            or request.headers.get("Sign")
+            or request.headers.get("sign")
+        )
+        if not received_sign:
+            logger.warning("Prodamus webhook: отсутствует подпись")
+            return web.Response(status=403, text="No signature")
+
+        nested_data = parse_bracket_form(post_data)
+        if not HmacHelper.verify(nested_data, PRODAMUS_SECRET, received_sign):
+            logger.warning("Prodamus webhook: неверная подпись")
+            return web.Response(status=403, text="Invalid signature")
+
+        if post_data.get("payment_status") == "success":
+            order_id = ""
+            for candidate in (post_data.get("order_num"), post_data.get("order_id")):
+                if candidate and str(candidate).startswith("anketa-"):
+                    order_id = str(candidate)
+                    break
+            if not order_id:
+                order_id = str(post_data.get("order_num") or post_data.get("order_id") or "")
+
+            parts = order_id.split("-")
+            if len(parts) >= 3 and parts[0] == "anketa" and parts[1].isdigit() and parts[2].isdigit():
+                app_id = int(parts[1])
+                user_id = int(parts[2])
+                amount = int(float(post_data.get("sum", BOOKING_AMOUNT) or BOOKING_AMOUNT))
+
+                app_row = db.get_application(app_id)
+                user_row = db.get_user(user_id) or {}
+                # Защита от дублей (идемпотентность по ТЗ)
+                if (app_row and app_row.get("payment_status") == "PAID_CONFIRMED") or db.check_payment_exists(order_id):
+                    logger.info(f"⏭ Prodamus duplicate webhook ignored: order_id={order_id!r}, app_id={app_id}")
+                    return web.Response(text="success")
+
+                db.save_payment(order_id, app_id, user_id, amount)
+                db.update_application_payment_status(app_id, user_id, "PAID_CONFIRMED")
+                db.cancel_pushes(user_id=user_id, application_id=app_id)
+                db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+
+                username = (app_row.get("username") if app_row else None) or user_row.get("username")
+                user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
+                result_text = (app_row.get("voice_reply") if app_row else None) or user_row.get("voice_reply") or ""
+
+                log_funnel(user_id, username, "pay_yes", f"Заявка №{app_id}, {amount} ₽ (Prodamus)")
+
+                u_tag = f"@{html.escape(username)}" if username else f"id:{user_id}"
+                await notify_admin_alert(
+                    text_html=f"✅ <b>ОПЛАТА ПОДТВЕРЖДЕНА (Prodamus) — Заявка №{app_id}</b>, {amount} ₽, {u_tag}",
+                    user_id=user_id,
+                    user_name=user_name,
+                    username=username,
+                    reply_markup=get_client_card_keyboard(user_id, username=username),
+                )
+
+                pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+                try:
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            f"Оплата получена, спасибо! Ваша заявка №{app_id} подтверждена. "
+                            "Нажмите кнопку ниже, чтобы перейти в диалог — я напишу вам для запроса фото и времени разбора:"
+                        ),
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                            [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+                        ]),
+                    )
+                    log_funnel(user_id, username, "pm_button_sent", f"Заявка №{app_id}, сценарий=PAID_CONFIRMED")
+                except TelegramForbiddenError:
+                    logger.warning(f"Клиент {user_id} заблокировал бота при подтверждении оплаты Заявки №{app_id}")
+                except Exception as e:
+                    logger.error(f"Ошибка отправки подтверждения оплаты клиенту {user_id}: {e}")
+
+        return web.Response(text="success")
+    except Exception as e:
+        logger.error(f"Prodamus webhook error: {e}")
+        return web.Response(status=500, text="Error")
+
+
+async def push_worker():
+    """Фоновый планировщик автонапоминаний с окном тишины 11:00–20:00 МСК и защитой от блокировок."""
+    logger.info("⏰ Планировщик пуш-уведомлений запущен (окно 11:00–20:00 МСК)")
+    while True:
+        try:
+            current_msk = now_msk()
+            due = db.get_due_pushes(current_msk.isoformat())
+            for p in due:
+                push_id = p["id"]
+                user_id = p["user_id"]
+                app_id = p.get("application_id")
+                push_type = p["push_type"]
+
+                # Тихие часы (11:00–20:00 МСК) для клиентских пушей
+                if push_type in ("abandoned_survey", "unpaid_1", "unpaid_2"):
+                    if current_msk.hour < 11 or current_msk.hour >= 20:
+                        next_slot = clamp_to_quiet_hours_msk(current_msk)
+                        db.reschedule_push(push_id, next_slot.isoformat())
+                        continue
+
+                user_row = db.get_user(user_id) or {}
+                app_row = db.get_application(app_id) if app_id else None
+                app_status = (app_row.get("payment_status") if app_row else None) or user_row.get("payment_status") or ""
+                username = (app_row.get("username") if app_row else None) or user_row.get("username")
+
+                if push_type == "abandoned_survey":
+                    draft = db.get_survey_draft(user_id)
+                    if not draft or draft.get("abandoned_push_sent"):
+                        db.mark_push_status(push_id, "cancelled")
+                        continue
+                    try:
+                        await bot.send_message(
+                            chat_id=user_id,
+                            text=PUSH_ABANDONED_TEXT,
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                [InlineKeyboardButton(text="Продолжить анкету", callback_data="resume_survey")]
+                            ]),
+                        )
+                        draft["abandoned_push_sent"] = True
+                        db.save_survey_draft(user_id, draft)
+                        db.mark_push_status(push_id, "sent")
+                        log_funnel(user_id, username, "push_abandoned")
+                    except TelegramForbiddenError:
+                        logger.warning(f"Пользователь {user_id} заблокировал бота (push=abandoned_survey)")
+                        db.update_application_payment_status(app_id, user_id, "BLOCKED")
+                        db.mark_push_status(push_id, "cancelled")
+                        db.cancel_pushes(user_id=user_id)
+                    except Exception as e:
+                        logger.warning(f"Ошибка отправки abandoned_survey клиенту {user_id}: {e}")
+
+                elif push_type in ("unpaid_1", "unpaid_2"):
+                    if app_status != "NEW" or not app_id:
+                        db.mark_push_status(push_id, "cancelled")
+                        continue
+                    if db.count_sent_pushes(user_id, app_id, ["unpaid_1", "unpaid_2"]) >= 2:
+                        db.mark_push_status(push_id, "cancelled")
+                        continue
+                    text = PUSH_UNPAID_1_TEXT if push_type == "unpaid_1" else PUSH_UNPAID_2_TEXT
+                    kb = await build_booking_keyboard(
+                        app_id,
+                        user_id,
+                        question_first=(push_type == "unpaid_2"),
+                    )
+                    try:
+                        await bot.send_message(chat_id=user_id, text=text, reply_markup=kb)
+                        db.mark_push_status(push_id, "sent")
+                        log_funnel(
+                            user_id,
+                            username,
+                            "push_unpaid_1" if push_type == "unpaid_1" else "push_unpaid_2",
+                            f"Заявка №{app_id}"
+                        )
+                    except TelegramForbiddenError:
+                        logger.warning(f"Пользователь {user_id} заблокировал бота (push={push_type}, Заявка №{app_id})")
+                        db.update_application_payment_status(app_id, user_id, "BLOCKED")
+                        db.mark_push_status(push_id, "cancelled")
+                        db.cancel_pushes(user_id=user_id, application_id=app_id)
+                    except Exception as e:
+                        logger.warning(f"Ошибка отправки {push_type} клиенту {user_id}: {e}")
+
+                elif push_type == "admin_24h":
+                    if app_status != "NEW" or not app_id:
+                        db.mark_push_status(push_id, "cancelled")
+                        continue
+                    user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
+                    try:
+                        await notify_admin_alert(
+                            text_html=f"⏳ <b>Заявка №{app_id}</b> — дошла до оплаты, но за 24 ч не оплатила и не нажала кнопку.",
+                            user_id=user_id,
+                            user_name=user_name,
+                            username=username,
+                            reply_markup=get_client_card_keyboard(user_id, username=username),
+                        )
+                        db.mark_push_status(push_id, "sent")
+                        log_funnel(user_id, username, "push_admin_24h", f"Заявка №{app_id}")
+                    except Exception as e:
+                        logger.warning(f"Ошибка отправки admin_24h для Заявки №{app_id}: {e}")
+                else:
+                    db.mark_push_status(push_id, "cancelled")
+        except Exception as e:
+            logger.error(f"Ошибка в push_worker: {e}")
+
+        await asyncio.sleep(30)
 
 
 # ================== СТАРТ ПРИЛОЖЕНИЯ ==================
@@ -2004,6 +2495,23 @@ async def main():
         logger.error("❌ Невозможно запустить бота без настоящего BOT_TOKEN!")
         return
     db.init_db()
+    await get_bot_username()
+
+    asyncio.create_task(push_worker())
+
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="Anketa Bot Webhook Server Running OK"))
+    app.router.add_get("/prodamus_webhook", lambda r: web.Response(text="Anketa Bot Webhook Server Running OK"))
+    app.router.add_post("/prodamus_webhook", prodamus_webhook)
+    app.router.add_post("/", prodamus_webhook)
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.getenv("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"🌐 Webhook-сервер Prodamus запущен на порту {port}")
+
     logger.info("🚀 Бот «Анкета» запущен.")
     await dp.start_polling(bot)
 

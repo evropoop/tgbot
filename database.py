@@ -13,7 +13,7 @@ from typing import Optional, Dict, Any, List
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tgbot.db")
+DB_PATH = os.path.join(os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(__file__)), "tgbot.db")
 
 
 class ClosingConnection:
@@ -82,6 +82,7 @@ def init_db():
             ("client_contact", "TEXT"),
             ("voice_reply", "TEXT"),
             ("payment_status", "TEXT"),
+            ("draft_json", "TEXT"),
         ]
         for col_name, col_type in new_user_columns:
             try:
@@ -196,6 +197,37 @@ def init_db():
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_funnel_created ON funnel_events(created_at)
+        """)
+
+        # Таблица оплат Prodamus (для идемпотентности webhook)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS payments (
+                payment_id TEXT PRIMARY KEY,
+                application_id INTEGER,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        # Таблица отложенных автонапоминаний (пуши)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scheduled_pushes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                application_id INTEGER,
+                push_type TEXT NOT NULL,
+                scheduled_at TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                sent_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pushes_status_time ON scheduled_pushes(status, scheduled_at)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pushes_user_app ON scheduled_pushes(user_id, application_id)
         """)
         conn.commit()
     logger.info("База данных tgbot.db инициализирована.")
@@ -702,3 +734,172 @@ def get_funnel_stats() -> Dict[str, Any]:
         "unique_by_step": unique_by_step,
         "stuck_counts": stuck_counts,
     }
+
+
+# ================== ЧЕРНОВИК АНКЕТЫ (ПРОДОЛЖЕНИЕ ПОСЛЕ ПАУЗЫ) ==================
+
+def save_survey_draft(user_id: int, draft: Dict[str, Any]):
+    """Сохраняет текущий прогресс анкеты, чтобы клиентка могла продолжить после пуша или рестарта."""
+    now = datetime.now().isoformat()
+    draft_str = json.dumps(draft, ensure_ascii=False)
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO users (user_id, draft_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                draft_json = excluded.draft_json,
+                updated_at = excluded.updated_at
+        """, (user_id, draft_str, now, now))
+        conn.commit()
+
+
+def get_survey_draft(user_id: int) -> Optional[Dict[str, Any]]:
+    user = get_user(user_id)
+    raw = user.get("draft_json") if user else None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def clear_survey_draft(user_id: int):
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE users SET draft_json = NULL, updated_at = ? WHERE user_id = ?", (now, user_id))
+        conn.commit()
+
+
+# ================== ОПЛАТЫ PRODAMUS ==================
+
+def check_payment_exists(payment_id: str) -> bool:
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM payments WHERE payment_id = ?", (payment_id,))
+        return cursor.fetchone() is not None
+
+
+def save_payment(payment_id: str, application_id: Optional[int], user_id: int, amount: int) -> bool:
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "INSERT INTO payments (payment_id, application_id, user_id, amount, created_at) VALUES (?, ?, ?, ?, ?)",
+                (payment_id, application_id, user_id, amount, now)
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+# ================== ПЛАНИРОВЩИК АВТОНАПОМИНАНИЙ ==================
+
+def schedule_push(
+    user_id: int,
+    application_id: Optional[int],
+    push_type: str,
+    scheduled_at_iso: str,
+    replace_pending: bool = True,
+):
+    now = datetime.now().isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if replace_pending:
+            if application_id is not None:
+                cursor.execute("""
+                    UPDATE scheduled_pushes
+                    SET status = 'cancelled'
+                    WHERE user_id = ? AND application_id = ? AND push_type = ? AND status = 'pending'
+                """, (user_id, application_id, push_type))
+            else:
+                cursor.execute("""
+                    UPDATE scheduled_pushes
+                    SET status = 'cancelled'
+                    WHERE user_id = ? AND push_type = ? AND status = 'pending'
+                """, (user_id, push_type))
+
+        cursor.execute("""
+            INSERT INTO scheduled_pushes (user_id, application_id, push_type, scheduled_at, status, created_at)
+            VALUES (?, ?, ?, ?, 'pending', ?)
+        """, (user_id, application_id, push_type, scheduled_at_iso, now))
+        conn.commit()
+
+
+def cancel_pushes(
+    user_id: Optional[int] = None,
+    application_id: Optional[int] = None,
+    push_types: Optional[List[str]] = None,
+):
+    clauses = ["status = 'pending'"]
+    params: List[Any] = []
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if application_id is not None:
+        clauses.append("application_id = ?")
+        params.append(application_id)
+    if push_types:
+        placeholders = ",".join("?" for _ in push_types)
+        clauses.append(f"push_type IN ({placeholders})")
+        params.extend(push_types)
+
+    sql = f"UPDATE scheduled_pushes SET status = 'cancelled' WHERE {' AND '.join(clauses)}"
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(sql, params)
+        conn.commit()
+
+
+def get_due_pushes(now_iso: str) -> List[Dict[str, Any]]:
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM scheduled_pushes
+            WHERE status = 'pending' AND scheduled_at <= ?
+            ORDER BY scheduled_at ASC, id ASC
+        """, (now_iso,))
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def mark_push_status(push_id: int, status: str):
+    now = datetime.now().isoformat() if status == "sent" else None
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE scheduled_pushes SET status = ?, sent_at = COALESCE(?, sent_at) WHERE id = ?",
+            (status, now, push_id)
+        )
+        conn.commit()
+
+
+def reschedule_push(push_id: int, new_scheduled_at_iso: str):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE scheduled_pushes SET scheduled_at = ? WHERE id = ? AND status = 'pending'",
+            (new_scheduled_at_iso, push_id)
+        )
+        conn.commit()
+
+
+def count_sent_pushes(user_id: int, application_id: Optional[int], push_types: List[str]) -> int:
+    placeholders = ",".join("?" for _ in push_types)
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if application_id is not None:
+            cursor.execute(
+                f"SELECT COUNT(*) AS cnt FROM scheduled_pushes WHERE user_id = ? AND application_id = ? AND push_type IN ({placeholders}) AND status = 'sent'",
+                [user_id, application_id, *push_types]
+            )
+        else:
+            cursor.execute(
+                f"SELECT COUNT(*) AS cnt FROM scheduled_pushes WHERE user_id = ? AND push_type IN ({placeholders}) AND status = 'sent'",
+                [user_id, *push_types]
+            )
+        row = cursor.fetchone()
+        return row["cnt"] if row else 0
