@@ -177,7 +177,7 @@ PRODAMUS_SECRET = (os.getenv("PRODAMUS_SECRET") or "").strip()
 PRODAMUS_SYS = (os.getenv("PRODAMUS_SYS") or "").strip()
 
 BOOKING_AMOUNT = 500
-BOOKING_PRODUCT_NAME = "Предоплата онлайн-разбора домашнего ухода"
+BOOKING_PRODUCT_NAME = "Предоплата информационно-консультационной услуги: онлайн-разбор домашнего ухода"
 
 MSK_TZ = timezone(timedelta(hours=3))
 ABANDONED_DELAY_HOURS = 2.5
