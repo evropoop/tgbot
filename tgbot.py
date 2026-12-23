@@ -169,6 +169,8 @@ else:
 
 IMAGE_URL = "https://pbt.storage.yandexcloud.net/cp_upload/3226d6315635f4e60bebd98a6421ea7a_full.jpeg"
 OPERATOR_PERSONAL_USERNAME = os.getenv("OPERATOR_PERSONAL_USERNAME", "miroslavskayaboks").strip().lstrip("@")
+OFFER_URL = os.getenv("OFFER_URL", "https://docs.google.com/document/d/1FOaPp-S5rpJSlg2qWukQ3cyBCjxhEbfd0LCLaM4gE08/edit?usp=sharing").strip()
+CONSENT_URL = os.getenv("CONSENT_URL", "https://docs.google.com/document/d/1OzOPwWki-_hdjY30R0A9Wp3xsdBGvrlnNPRT-IhgynA/edit?usp=sharing").strip()
 
 PRODAMUS_URL = (os.getenv("PRODAMUS_URL") or "").strip()
 PRODAMUS_SECRET = (os.getenv("PRODAMUS_SECRET") or "").strip()
@@ -1089,22 +1091,26 @@ async def cmd_start(message: types.Message, state: FSMContext):
 async def send_start_greeting(message: types.Message, state: FSMContext):
     await state.set_state(Form.waiting_for_start)
     log_funnel_from_message(message, "greeting", "экран приветствия с кнопкой")
+    safe_offer = html.escape(OFFER_URL, quote=True)
+    safe_consent = html.escape(CONSENT_URL, quote=True)
     caption = (
         "Привет. Я — Мария Мирославская.\n"
         "Здесь мы заканчиваем с хаосом в уходе. Только точная биохимия и доказательная космецевтика.\n\n"
         "Сейчас мы соберем ваш анамнез. Этот алгоритм заменяет первичную консультацию, "
         "поэтому отвечайте максимально честно — на базе этих данных я лично составлю ваш разбор кожи.\n\n"
         "Готовы выстроить правильную физиологию кожи?\n"
-        "👇 Жмите кнопку ниже."
+        "👇 Жмите кнопку ниже.\n\n"
+        f"Нажимая кнопку, вы принимаете условия <a href='{safe_offer}'>Публичной оферты</a> "
+        f"и даете <a href='{safe_consent}'>Согласие на обработку персональных данных</a>."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="▶️ Начать разбор кожи", callback_data="start_survey")]
     ])
     try:
-        await message.answer_photo(photo=IMAGE_URL, caption=caption, reply_markup=kb)
+        await message.answer_photo(photo=IMAGE_URL, caption=caption, parse_mode="HTML", reply_markup=kb)
     except Exception as e:
         logger.warning(f"Не удалось отправить фото приветствия: {e}")
-        await message.answer(caption, reply_markup=kb)
+        await message.answer(caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=kb)
 
 
 async def persist_survey_draft_and_schedule_push(user_id: int, state: FSMContext, waiting_voice_reply: bool = False):
