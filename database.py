@@ -431,6 +431,50 @@ def get_all_applications() -> List[Dict[str, Any]]:
         return [dict(row) for row in cursor.fetchall()]
 
 
+def get_unpaid_applications(limit: int = 15) -> List[Dict[str, Any]]:
+    """Возвращает последние заявки, по которым бронь ещё не подтверждена."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM applications
+            WHERE COALESCE(payment_status, '') != 'PAID_CONFIRMED'
+            ORDER BY id DESC
+            LIMIT ?
+        """, (limit,))
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def find_application_by_target(target: str) -> Optional[Dict[str, Any]]:
+    """Ищет заявку по номеру (13), Telegram ID (441638294) или @username."""
+    clean = (target or "").strip()
+    if not clean:
+        return None
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if clean.isdigit():
+            val = int(clean)
+            cursor.execute("SELECT * FROM applications WHERE id = ?", (val,))
+            row = cursor.fetchone()
+            if row:
+                return dict(row)
+            cursor.execute(
+                "SELECT * FROM applications WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (val,)
+            )
+            row = cursor.fetchone()
+            if row:
+                return dict(row)
+            return None
+
+        uname = clean.lstrip("@").lower()
+        cursor.execute(
+            "SELECT * FROM applications WHERE LOWER(COALESCE(username, '')) = ? ORDER BY id DESC LIMIT 1",
+            (uname,)
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
 def set_user_thread_id(user_id: int, thread_id: int):
     now = datetime.now().isoformat()
     with get_connection() as conn:

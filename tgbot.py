@@ -169,6 +169,8 @@ else:
 
 IMAGE_URL = "https://pbt.storage.yandexcloud.net/cp_upload/3226d6315635f4e60bebd98a6421ea7a_full.jpeg"
 OPERATOR_PERSONAL_USERNAME = os.getenv("OPERATOR_PERSONAL_USERNAME", "miroslavskayaboks").strip().lstrip("@")
+MANUAL_PAY_ADMIN_ID = 1962088357
+MANUAL_PAY_ADMIN_USERNAME = "evro_poop"
 OFFER_URL = os.getenv("OFFER_URL", "https://docs.google.com/document/d/1FOaPp-S5rpJSlg2qWukQ3cyBCjxhEbfd0LCLaM4gE08/edit?usp=sharing").strip()
 CONSENT_URL = os.getenv("CONSENT_URL", "https://docs.google.com/document/d/1OzOPwWki-_hdjY30R0A9Wp3xsdBGvrlnNPRT-IhgynA/edit?usp=sharing").strip()
 
@@ -901,6 +903,14 @@ def is_operator(user_id: int) -> bool:
     return user_id in get_target_operators()
 
 
+def is_manual_pay_admin(tg_user: Optional[types.User]) -> bool:
+    """Доступ к /mark_paid разрешён только @Evro_poop."""
+    if not tg_user:
+        return False
+    uname = (tg_user.username or "").strip().lstrip("@").lower()
+    return tg_user.id == MANUAL_PAY_ADMIN_ID or uname == MANUAL_PAY_ADMIN_USERNAME
+
+
 def get_client_card_keyboard(client_id: int, username: Optional[str] = None) -> InlineKeyboardMarkup:
     if username:
         clean_user = username.strip().lstrip("@")
@@ -1114,6 +1124,73 @@ async def cmd_start(message: types.Message, state: FSMContext):
     log_funnel(user_id, username, "start", "новый вход")
     await state.clear()
     await send_start_greeting(message, state)
+
+
+@dp.message(Command("mark_paid"), StateFilter("*"))
+async def cmd_mark_paid(message: types.Message):
+    """Ручное подтверждение брони 500 ₽ (доступно только @Evro_poop)."""
+    if not is_manual_pay_admin(message.from_user):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if not arg:
+        recent = db.get_unpaid_applications(limit=15)
+        lines = [
+            "Использование: <code>/mark_paid НОМЕР_ЗАЯВКИ</code>, "
+            "<code>/mark_paid TG_ID</code> или <code>/mark_paid @username</code>.\n",
+        ]
+        if recent:
+            lines.append("<b>Последние неподтверждённые заявки:</b>")
+            for r in recent:
+                u_part = f"@{html.escape(r['username'])}" if r.get("username") else f"id:{r['user_id']}"
+                st = html.escape(r.get("payment_status") or "—")
+                nm = html.escape(r.get("user_name") or "Клиент")
+                lines.append(f"• №<b>{r['id']}</b> — {nm} ({u_part}) | <i>{st}</i>")
+        else:
+            lines.append("Неподтверждённых заявок сейчас нет.")
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    app_row = db.find_application_by_target(arg)
+    if not app_row:
+        await message.answer(
+            f"❌ Заявка по запросу <code>{html.escape(arg)}</code> не найдена.",
+            parse_mode="HTML"
+        )
+        return
+
+    app_id = app_row["id"]
+    user_id = app_row["user_id"]
+    if app_row.get("payment_status") == "PAID_CONFIRMED":
+        await message.answer(
+            f"ℹ️ Заявка №<b>{app_id}</b> (<code>id:{user_id}</code>) уже имеет статус <b>PAID_CONFIRMED</b>.",
+            parse_mode="HTML"
+        )
+        return
+
+    manual_payment_id = f"manual-{app_id}-{user_id}-{int(now_msk().timestamp())}"
+    client_sent, client_err = await _confirm_application_paid(
+        app_id=app_id,
+        user_id=user_id,
+        payment_id=manual_payment_id,
+        amount=BOOKING_AMOUNT,
+        source_label="ручное подтверждение @Evro_poop",
+    )
+
+    u_tag = f"@{html.escape(app_row['username'])}" if app_row.get("username") else f"id:{user_id}"
+    if client_sent:
+        delivery_info = "✅ Клиенту отправлено подтверждение оплаты и кнопка диалога, пуши отменены."
+    elif client_err == "blocked":
+        delivery_info = "⚠️ Статус обновлён и пуши отменены, но клиент заблокировал бота (сообщение не доставлено)."
+    else:
+        delivery_info = f"⚠️ Статус обновлён и пуши отменены, но отправка клиенту не удалась: {html.escape(client_err)}"
+
+    await message.answer(
+        f"✅ <b>Заявка №{app_id}</b> ({html.escape(app_row.get('user_name') or 'Клиент')}, {u_tag}) переведена в <b>PAID_CONFIRMED</b>.\n"
+        f"{delivery_info}",
+        parse_mode="HTML"
+    )
 
 
 async def send_start_greeting(message: types.Message, state: FSMContext):
@@ -2051,6 +2128,21 @@ async def process_payment_ready_text(message: types.Message, state: FSMContext):
     user_info = db.get_user(user_id) or {}
     data = await state.get_data()
     app_id = data.get("application_id") or user_info.get("application_id") or user_id
+    app_row = db.get_application(app_id) if app_id else None
+    p_status = (app_row.get("payment_status") if app_row else None) or user_info.get("payment_status") or ""
+
+    if p_status == "PAID_CONFIRMED":
+        result_text = (app_row.get("voice_reply") if app_row else None) or user_info.get("voice_reply") or ""
+        await state.clear()
+        pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+        await message.answer(
+            f"Ваша бронь по заявке №{app_id} подтверждена! Нажмите кнопку ниже, чтобы перейти в диалог:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+            ])
+        )
+        return
+
     log_funnel(
         user_id,
         message.from_user.username,
@@ -2333,6 +2425,59 @@ async def handle_private_message(message: types.Message, state: FSMContext):
     log_funnel(sender_id, message.from_user.username, "pay_screen", "восстановлен после сообщения в ЛС")
 
 
+async def _confirm_application_paid(
+    app_id: int,
+    user_id: int,
+    payment_id: str,
+    amount: int,
+    source_label: str = "Prodamus",
+) -> tuple[bool, str]:
+    """Фиксирует оплату, отменяет пуши, уведомляет Марию/админов и отправляет клиенту кнопку диалога."""
+    app_row = db.get_application(app_id)
+    user_row = db.get_user(user_id) or {}
+
+    db.save_payment(payment_id, app_id, user_id, amount)
+    db.update_application_payment_status(app_id, user_id, "PAID_CONFIRMED")
+    db.cancel_pushes(user_id=user_id)
+    db.clear_survey_draft(user_id)
+
+    username = (app_row.get("username") if app_row else None) or user_row.get("username")
+    user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
+    result_text = (app_row.get("voice_reply") if app_row else None) or user_row.get("voice_reply") or ""
+
+    log_funnel(user_id, username, "pay_yes", f"Заявка №{app_id}, {amount} ₽ ({source_label})")
+
+    u_tag = f"@{html.escape(username)}" if username else f"id:{user_id}"
+    await notify_admin_alert(
+        text_html=f"✅ <b>ОПЛАТА ПОДТВЕРЖДЕНА ({html.escape(source_label)}) — Заявка №{app_id}</b>, {amount} ₽, {u_tag}",
+        user_id=user_id,
+        user_name=user_name,
+        username=username,
+        reply_markup=get_client_card_keyboard(user_id, username=username),
+    )
+
+    pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
+    try:
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"Оплата получена, спасибо! Ваша заявка №{app_id} подтверждена. "
+                "Нажмите кнопку ниже, чтобы перейти в диалог — я напишу вам для запроса фото и времени разбора:"
+            ),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
+            ]),
+        )
+        log_funnel(user_id, username, "pm_button_sent", f"Заявка №{app_id}, сценарий=PAID_CONFIRMED")
+        return True, ""
+    except TelegramForbiddenError:
+        logger.warning(f"Клиент {user_id} заблокировал бота при подтверждении оплаты Заявки №{app_id}")
+        return False, "blocked"
+    except Exception as e:
+        logger.error(f"Ошибка отправки подтверждения оплаты клиенту {user_id}: {e}")
+        return False, str(e)
+
+
 # ================== PRODAMUS WEBHOOK И ПЛАНИРОВЩИК ПУШЕЙ ==================
 async def prodamus_webhook(request: web.Request) -> web.Response:
     """Обрабатывает webhook от Prodamus (формат и проверка подписи аналогично cosmetic_bot)."""
@@ -2381,48 +2526,18 @@ async def prodamus_webhook(request: web.Request) -> web.Response:
                 amount = int(float(post_data.get("sum", BOOKING_AMOUNT) or BOOKING_AMOUNT))
 
                 app_row = db.get_application(app_id)
-                user_row = db.get_user(user_id) or {}
                 # Защита от дублей (идемпотентность по ТЗ)
                 if (app_row and app_row.get("payment_status") == "PAID_CONFIRMED") or db.check_payment_exists(order_id):
                     logger.info(f"⏭ Prodamus duplicate webhook ignored: order_id={order_id!r}, app_id={app_id}")
                     return web.Response(text="success")
 
-                db.save_payment(order_id, app_id, user_id, amount)
-                db.update_application_payment_status(app_id, user_id, "PAID_CONFIRMED")
-                db.cancel_pushes(user_id=user_id)
-
-                username = (app_row.get("username") if app_row else None) or user_row.get("username")
-                user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
-                result_text = (app_row.get("voice_reply") if app_row else None) or user_row.get("voice_reply") or ""
-
-                log_funnel(user_id, username, "pay_yes", f"Заявка №{app_id}, {amount} ₽ (Prodamus)")
-
-                u_tag = f"@{html.escape(username)}" if username else f"id:{user_id}"
-                await notify_admin_alert(
-                    text_html=f"✅ <b>ОПЛАТА ПОДТВЕРЖДЕНА (Prodamus) — Заявка №{app_id}</b>, {amount} ₽, {u_tag}",
+                await _confirm_application_paid(
+                    app_id=app_id,
                     user_id=user_id,
-                    user_name=user_name,
-                    username=username,
-                    reply_markup=get_client_card_keyboard(user_id, username=username),
+                    payment_id=order_id,
+                    amount=amount,
+                    source_label="Prodamus",
                 )
-
-                pm_url = build_status_pm_url(OPERATOR_PERSONAL_USERNAME, app_id, "бронь 500 ₽ оплачена", result_text)
-                try:
-                    await bot.send_message(
-                        chat_id=user_id,
-                        text=(
-                            f"Оплата получена, спасибо! Ваша заявка №{app_id} подтверждена. "
-                            "Нажмите кнопку ниже, чтобы перейти в диалог — я напишу вам для запроса фото и времени разбора:"
-                        ),
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                            [InlineKeyboardButton(text="✉️ Перейти в диалог", url=pm_url)]
-                        ]),
-                    )
-                    log_funnel(user_id, username, "pm_button_sent", f"Заявка №{app_id}, сценарий=PAID_CONFIRMED")
-                except TelegramForbiddenError:
-                    logger.warning(f"Клиент {user_id} заблокировал бота при подтверждении оплаты Заявки №{app_id}")
-                except Exception as e:
-                    logger.error(f"Ошибка отправки подтверждения оплаты клиенту {user_id}: {e}")
 
         return web.Response(text="success")
     except Exception as e:
