@@ -356,6 +356,10 @@ async def generate_prodamus_booking_link(app_id: int, user_id: int) -> Optional[
         ],
     }
 
+    signature_url = (os.getenv("PRODAMUS_NOTIFICATION_URL") or "").strip()
+    if signature_url:
+        data["urlNotification"] = signature_url
+
     signature = HmacHelper.create(data, PRODAMUS_SECRET)
     data["signature"] = signature
     flat_params = flatten_form(data)
@@ -931,6 +935,32 @@ async def ensure_operator_topic(user_id: int, user_name: str, username: Optional
         return None
 
 
+async def _send_operator_message(
+    chat_id: int,
+    text_html: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    message_thread_id: Optional[int] = None,
+) -> Optional[types.Message]:
+    """Отправляет сообщение оператору/в топик; при BUTTON_USER_PRIVACY_RESTRICTED повторяет без кнопки."""
+    kwargs: Dict[str, Any] = {"chat_id": chat_id, "text": text_html, "parse_mode": "HTML"}
+    if message_thread_id is not None:
+        kwargs["message_thread_id"] = message_thread_id
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+
+    try:
+        return await bot.send_message(**kwargs)
+    except TelegramBadRequest as e:
+        if reply_markup is not None and (
+            "BUTTON_USER_PRIVACY_RESTRICTED" in str(e)
+            or "reply_markup" in str(e).lower()
+        ):
+            logger.warning(f"Повторная отправка в чат {chat_id} без inline-кнопки ({e})")
+            kwargs.pop("reply_markup", None)
+            return await bot.send_message(**kwargs)
+        raise
+
+
 async def notify_admin_alert(
     text_html: str,
     user_id: Optional[int] = None,
@@ -941,13 +971,12 @@ async def notify_admin_alert(
     """Отправляет статусное уведомление в админ-чат (операторам в ЛС и в форум-топик при его наличии)."""
     for oid in get_target_operators():
         try:
-            sent_msg = await bot.send_message(
+            sent_msg = await _send_operator_message(
                 chat_id=oid,
-                text=text_html,
-                parse_mode="HTML",
+                text_html=text_html,
                 reply_markup=reply_markup,
             )
-            if user_id:
+            if user_id and sent_msg:
                 db.save_message_routing(sent_msg.message_id, oid, user_id)
         except Exception as e:
             logger.error(f"Не удалось отправить админ-уведомление оператору {oid}: {e}")
@@ -957,11 +986,10 @@ async def notify_admin_alert(
         try:
             thread_id = await ensure_operator_topic(user_id, user_name, username)
             if thread_id:
-                await bot.send_message(
+                await _send_operator_message(
                     chat_id=op_chat_id,
                     message_thread_id=thread_id,
-                    text=text_html,
-                    parse_mode="HTML",
+                    text_html=text_html,
                     reply_markup=reply_markup,
                 )
         except Exception as e:
@@ -1002,13 +1030,13 @@ async def forward_full_survey_to_specialist(
         try:
             for idx, p in enumerate(parts):
                 markup = kb if idx == len(parts) - 1 else None
-                sent_msg = await bot.send_message(
+                sent_msg = await _send_operator_message(
                     chat_id=oid,
-                    text=p,
-                    parse_mode="HTML",
-                    reply_markup=markup
+                    text_html=p,
+                    reply_markup=markup,
                 )
-                db.save_message_routing(sent_msg.message_id, oid, user_id)
+                if sent_msg:
+                    db.save_message_routing(sent_msg.message_id, oid, user_id)
         except Exception as e:
             logger.error(f"Не удалось отправить заявку №{app_id} оператору {oid}: {e}")
 
@@ -1017,25 +1045,25 @@ async def forward_full_survey_to_specialist(
         try:
             thread_id = await ensure_operator_topic(user_id, user_name, username)
             if thread_id:
-                first_msg = await bot.send_message(
+                first_msg = await _send_operator_message(
                     chat_id=op_chat_id,
                     message_thread_id=thread_id,
-                    text=parts[0],
-                    parse_mode="HTML"
+                    text_html=parts[0],
+                    reply_markup=kb if len(parts) == 1 else None,
                 )
                 for idx, p in enumerate(parts[1:], start=1):
                     markup = kb if idx == len(parts) - 1 else None
-                    await bot.send_message(
+                    await _send_operator_message(
                         chat_id=op_chat_id,
                         message_thread_id=thread_id,
-                        text=p,
-                        parse_mode="HTML",
-                        reply_markup=markup
+                        text_html=p,
+                        reply_markup=markup,
                     )
-                try:
-                    await bot.pin_chat_message(chat_id=op_chat_id, message_id=first_msg.message_id)
-                except Exception:
-                    pass
+                if first_msg:
+                    try:
+                        await bot.pin_chat_message(chat_id=op_chat_id, message_id=first_msg.message_id)
+                    except Exception:
+                        pass
         except Exception as e:
             logger.error(f"Ошибка при отправке заявки №{app_id} в топик: {e}")
 
@@ -1149,7 +1177,7 @@ async def process_start_survey(callback: types.CallbackQuery, state: FSMContext)
         "survey_start",
         f"кнопка={callback.data}"
     )
-    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+    db.cancel_pushes(user_id=user_id)
     db.clear_survey_draft(user_id)
     await state.clear()
     await state.update_data(
@@ -1176,7 +1204,7 @@ async def process_start_text(message: types.Message, state: FSMContext):
         "survey_start",
         f"текст={message.text}"
     )
-    db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+    db.cancel_pushes(user_id=user_id)
     db.clear_survey_draft(user_id)
     await state.clear()
     await state.update_data(
@@ -1726,6 +1754,9 @@ async def complete_survey_and_send_voice(message: types.Message, state: FSMConte
     else:
         log_funnel(user_id, username, "voice_error", f"Заявка №{app_id}, tag={voice_tag}")
 
+    # Снимаем все незавершённые пуши прошлых заявок этого пользователя
+    db.cancel_pushes(user_id=user_id, push_types=["unpaid_1", "unpaid_2", "admin_24h"])
+
     # 4. Переводим клиентку в ожидание ответа на вопрос из голосового
     await state.set_state(Form.waiting_for_voice_reply)
     await state.update_data(
@@ -1809,6 +1840,9 @@ def _load_lead_context(
 
 async def schedule_unpaid_booking_pushes(user_id: int, app_id: int):
     """Планирует до 2 пушей клиентке о брошенной броне и 1 админ-алерт через 24 ч."""
+    # Снимаем любые прежние незавершённые пуши (от старых заявок или черновиков),
+    # чтобы одна и та же клиентка не получала дубли по двум разным заявкам.
+    db.cancel_pushes(user_id=user_id)
     base_now = now_msk()
     if db.count_sent_pushes(user_id, app_id, ["unpaid_1", "unpaid_2"]) < 2:
         t1 = clamp_to_quiet_hours_msk(base_now + timedelta(hours=UNPAID_1_DELAY_HOURS))
@@ -2232,8 +2266,14 @@ async def handle_private_message(message: types.Message, state: FSMContext):
                 await message.answer(f"❌ Ошибка отправки клиенту: {e}")
         return
 
+    draft = db.get_survey_draft(sender_id)
+    if draft and draft.get("waiting_voice_reply"):
+        await state.update_data(**draft)
+        await state.set_state(Form.waiting_for_voice_reply)
+        await process_voice_reply(message, state)
+        return
+
     if not db.is_survey_completed(sender_id):
-        draft = db.get_survey_draft(sender_id)
         if draft:
             await message.answer(
                 PUSH_ABANDONED_TEXT,
@@ -2313,6 +2353,7 @@ async def prodamus_webhook(request: web.Request) -> web.Response:
             or post_data.pop("sign", None)
             or request.headers.get("Sign")
             or request.headers.get("sign")
+            or request.headers.get("Signature")
         )
         if not received_sign:
             logger.warning("Prodamus webhook: отсутствует подпись")
@@ -2323,7 +2364,8 @@ async def prodamus_webhook(request: web.Request) -> web.Response:
             logger.warning("Prodamus webhook: неверная подпись")
             return web.Response(status=403, text="Invalid signature")
 
-        if post_data.get("payment_status") == "success":
+        payment_status_val = (post_data.get("payment_status") or post_data.get("status") or "").strip().lower()
+        if payment_status_val == "success":
             order_id = ""
             for candidate in (post_data.get("order_num"), post_data.get("order_id")):
                 if candidate and str(candidate).startswith("anketa-"):
@@ -2347,8 +2389,7 @@ async def prodamus_webhook(request: web.Request) -> web.Response:
 
                 db.save_payment(order_id, app_id, user_id, amount)
                 db.update_application_payment_status(app_id, user_id, "PAID_CONFIRMED")
-                db.cancel_pushes(user_id=user_id, application_id=app_id)
-                db.cancel_pushes(user_id=user_id, push_types=["abandoned_survey"])
+                db.cancel_pushes(user_id=user_id)
 
                 username = (app_row.get("username") if app_row else None) or user_row.get("username")
                 user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
@@ -2410,13 +2451,21 @@ async def push_worker():
                         continue
 
                 user_row = db.get_user(user_id) or {}
+                latest_app_id = user_row.get("application_id")
                 app_row = db.get_application(app_id) if app_id else None
                 app_status = (app_row.get("payment_status") if app_row else None) or user_row.get("payment_status") or ""
                 username = (app_row.get("username") if app_row else None) or user_row.get("username")
 
                 if push_type == "abandoned_survey":
                     draft = db.get_survey_draft(user_id)
-                    if not draft or draft.get("abandoned_push_sent"):
+                    draft_app_id = draft.get("application_id") if draft else None
+                    draft_app = db.get_application(draft_app_id) if draft_app_id else None
+                    if (
+                        not draft
+                        or draft.get("abandoned_push_sent")
+                        or user_row.get("payment_status") in ("PAID_CONFIRMED", "QUESTION", "BLOCKED")
+                        or (draft_app and draft_app.get("payment_status") in ("NEW", "PAID_CONFIRMED", "QUESTION", "BLOCKED"))
+                    ):
                         db.mark_push_status(push_id, "cancelled")
                         continue
                     try:
@@ -2440,10 +2489,13 @@ async def push_worker():
                         logger.warning(f"Ошибка отправки abandoned_survey клиенту {user_id}: {e}")
 
                 elif push_type in ("unpaid_1", "unpaid_2"):
-                    if app_status != "NEW" or not app_id:
-                        db.mark_push_status(push_id, "cancelled")
-                        continue
-                    if db.count_sent_pushes(user_id, app_id, ["unpaid_1", "unpaid_2"]) >= 2:
+                    if (
+                        app_status != "NEW"
+                        or not app_id
+                        or (latest_app_id and app_id != latest_app_id)
+                        or db.count_sent_pushes(user_id, app_id, [push_type]) >= 1
+                        or db.count_sent_pushes(user_id, app_id, ["unpaid_1", "unpaid_2"]) >= 2
+                    ):
                         db.mark_push_status(push_id, "cancelled")
                         continue
                     text = PUSH_UNPAID_1_TEXT if push_type == "unpaid_1" else PUSH_UNPAID_2_TEXT
@@ -2470,7 +2522,12 @@ async def push_worker():
                         logger.warning(f"Ошибка отправки {push_type} клиенту {user_id}: {e}")
 
                 elif push_type == "admin_24h":
-                    if app_status != "NEW" or not app_id:
+                    if (
+                        app_status != "NEW"
+                        or not app_id
+                        or (latest_app_id and app_id != latest_app_id)
+                        or db.count_sent_pushes(user_id, app_id, ["admin_24h"]) >= 1
+                    ):
                         db.mark_push_status(push_id, "cancelled")
                         continue
                     user_name = (app_row.get("user_name") if app_row else None) or user_row.get("user_name") or "Клиент"
